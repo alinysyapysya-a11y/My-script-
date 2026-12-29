@@ -1,0 +1,1495 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+local UserInputService = game:GetService("UserInputService")
+local Lighting = game:GetService("Lighting")
+local CoreGui = game:GetService("CoreGui")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+local camera = workspace.CurrentCamera
+
+local SAVE_FILE = "UniversalToolBass_Save.json"
+local CUSTOM_MUSIC_FOLDER = "custom music"
+local AUDIO_EXTS = { ".mp3", ".m4a" }
+
+local VU_SEGMENTS = 12
+local VU_GAP_RATIO = 0.28
+
+local DEFAULTS = {
+	scale = 1.0,
+	volume = 1.5,
+	bassGain = 10,
+	distortion = 0.25,
+	shakeSensitivity = 1.0,
+	speakerKickPower = 0.65,
+}
+
+local SIDE_MODES = { "AUTO", "UP", "DOWN", "RIGHT", "LEFT", "FRONT", "BACK", "SEAT" }
+local SIDE_LABELS = {
+	AUTO = "AUTO", UP = "UP", DOWN = "DOWN", RIGHT = "RIGHT",
+	LEFT = "LEFT", FRONT = "FWD", BACK = "BACK", SEAT = "SEAT",
+}
+local COPY_SIDES = { "RIGHT", "LEFT", "UP" }
+
+local state = {
+	assetId = "",
+	soundId = "",
+	detectKeyword = "jbl",
+	volume = DEFAULTS.volume,
+	bassGain = DEFAULTS.bassGain,
+	distortion = DEFAULTS.distortion,
+	shakeSensitivity = DEFAULTS.shakeSensitivity,
+	shakeEnabled = true,
+	fovScaleEnabled = true,
+	bassBlurEnabled = true,
+	subBoosterEnabled = true,
+	baseFov = camera and camera.FieldOfView or 70,
+	speakerKickEnabled = true,
+	speakerKickPower = DEFAULTS.speakerKickPower,
+	showMeSub = true,
+	maxDistance = 85,
+	scale = DEFAULTS.scale,
+
+	subs = {},
+	nextSubId = 1,
+	activePickerSub = nil,
+	editingSub = nil,
+	copySideIndex = 1,
+
+	vuMeters = {},
+	nextVuId = 1,
+	activeVu = nil,
+	editingVu = nil,
+	ghostVu = nil,
+	ghostVuBaseSizes = nil,
+	ghostVuBaseOffsets = nil,
+	isPlacingVu = false,
+	ghostVuOriginPos = nil,
+	ghostVuPos = nil,
+	ghostVuPitch = 0,
+	ghostVuYaw = 0,
+	ghostVuRoll = 0,
+	vuScale = 1.0,
+
+	seats = {},
+	seatedSeat = nil,
+	seatWeld = nil,
+
+	deleteArmed = false,
+	lastDeleteTapSub = nil,
+	lastDeleteTapTime = 0,
+
+	assetPresets = {},
+	conePresetsByAsset = {},
+	savedSubsByPlace = {},
+	savedVusByPlace = {},
+
+	ghostSub = nil,
+	ghostBaseSizes = nil,
+	ghostBaseOffsets = nil,
+	isPlacing = false,
+	ghostOriginPos = nil,
+	ghostPos = nil,
+	ghostPitch = 0,
+	ghostYaw = 0,
+	ghostRoll = 0,
+	rotateStep = 15,
+
+	studioTool = "Move",
+	touchDragWorld = false,
+	followDot = true,
+	lookYawEnabled = true,
+	dotAutoHide = false,
+
+	isGizmoDragging = false,
+	lockedCamCF = nil,
+	prevCamType = nil,
+
+	guiCollapsed = false,
+	customTracks = {},
+	loudnessSmooth = 0,
+	shakePhase = 0,
+	kickPhase = 0,
+}
+
+local function extractAssetId(raw)
+	return string.match(tostring(raw or ""), "%d+") or ""
+end
+
+local function hasSupportedAudioExt(fileName)
+	local lower = string.lower(tostring(fileName or ""))
+	for _, ext in ipairs(AUDIO_EXTS) do
+		if string.sub(lower, -string.len(ext)) == ext then return true end
+	end
+	return false
+end
+
+local function safeMakeFolder(path)
+	if typeof(makefolder) == "function" and (typeof(isfolder) ~= "function" or not isfolder(path)) then
+		pcall(makefolder, path)
+	end
+end
+
+local function isSeatPart(d)
+	return d:IsA("BasePart") and string.find(d.Name, "^ToolBass_Seat_") ~= nil
+end
+
+local function getAnchorPart(model)
+	if not model then return nil end
+	if model:IsA("BasePart") then return model end
+	if model.PrimaryPart then return model.PrimaryPart end
+	return model:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function getAnchorCF(model)
+	local anchor = getAnchorPart(model)
+	return anchor and anchor.CFrame or CFrame.identity
+end
+
+local function makeStudioCFrame(pos, pitchDeg, yawDeg, rollDeg)
+	return CFrame.new(pos) * CFrame.Angles(0, math.rad(yawDeg), 0) * CFrame.Angles(math.rad(pitchDeg), 0, math.rad(rollDeg))
+end
+
+local function cfToComponents(cf)
+	local x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22 = cf:GetComponents()
+	return { x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22 }
+end
+
+local function componentsToCF(arr)
+	if type(arr) == "table" and #arr == 12 then
+		return CFrame.new(
+			tonumber(arr[1]) or 0, tonumber(arr[2]) or 0, tonumber(arr[3]) or 0,
+			tonumber(arr[4]) or 1, tonumber(arr[5]) or 0, tonumber(arr[6]) or 0,
+			tonumber(arr[7]) or 0, tonumber(arr[8]) or 1, tonumber(arr[9]) or 0,
+			tonumber(arr[10]) or 0, tonumber(arr[11]) or 0, tonumber(arr[12]) or 1
+		)
+	end
+	return CFrame.identity
+end
+
+local function buildPartKeyMap(model)
+	local keyByPart, partByKey, nameCounters = {}, {}, {}
+	if not model then return keyByPart, partByKey end
+	for _, d in ipairs(model:GetDescendants()) do
+		if d:IsA("BasePart") and not isSeatPart(d) then
+			local idx = (nameCounters[d.Name] or 0) + 1
+			nameCounters[d.Name] = idx
+			local key = d.Name .. "#" .. tostring(idx)
+			keyByPart[d] = key
+			partByKey[key] = d
+		end
+	end
+	return keyByPart, partByKey
+end
+
+local function collectMarkedConesForSub(entry)
+	local marked = {}
+	if not entry or not entry.model then return marked end
+	local rootCF = getAnchorCF(entry.model)
+	local keyByPart = buildPartKeyMap(entry.model)
+	for part, isCone in pairs(entry.cones or {}) do
+		if isCone and part and part.Parent and part:IsA("BasePart") then
+			local mode = (entry.coneSides and entry.coneSides[part]) or "AUTO"
+			if not table.find(SIDE_MODES, mode) then mode = "AUTO" end
+			local rel = rootCF:PointToObjectSpace(part.Position)
+			table.insert(marked, {
+				key = keyByPart[part] or (part.Name .. "#1"),
+				name = part.Name,
+				mode = mode,
+				rel = { rel.X, rel.Y, rel.Z },
+			})
+		end
+	end
+	return marked
+end
+
+local function findFallbackConesFromOtherSubs(targetEntry, assetId)
+	local cleanId = extractAssetId(assetId or (targetEntry and targetEntry.assetId))
+	for _, other in ipairs(state.subs) do
+		if other ~= targetEntry and other.model and other.model.Parent then
+			if cleanId == "" or extractAssetId(other.assetId) == cleanId then
+				local list = collectMarkedConesForSub(other)
+				if #list > 0 then return list end
+			end
+		end
+	end
+	local placeKey = tostring(game.PlaceId or 0)
+	local savedList = state.savedSubsByPlace[placeKey]
+	if type(savedList) == "table" then
+		for _, spec in ipairs(savedList) do
+			if type(spec.cones) == "table" and #spec.cones > 0 then
+				if cleanId == "" or extractAssetId(spec.assetId) == cleanId then return spec.cones end
+			end
+		end
+	end
+	if cleanId ~= "" and type(state.conePresetsByAsset[cleanId]) == "table" then
+		return state.conePresetsByAsset[cleanId]
+	end
+	return {}
+end
+
+local function applyConeMapToModel(model, savedCones, entry)
+	if not model or type(savedCones) ~= "table" then return end
+	entry.cones, entry.coneSides = {}, {}
+	local rootCF = getAnchorCF(model)
+	local items = #savedCones > 0 and savedCones or {}
+	if #items == 0 then
+		for key, mode in pairs(savedCones) do
+			local cleanName = string.match(tostring(key), "^(.-)#%d+$") or tostring(key)
+			table.insert(items, { name = cleanName, mode = mode, rel = nil })
+		end
+	end
+	local used = {}
+	for _, item in ipairs(items) do
+		local mode = (type(item) == "table" and item.mode) or "AUTO"
+		if not table.find(SIDE_MODES, mode) then mode = "AUTO" end
+		local targetName = type(item) == "table" and item.name or nil
+		local relArr = type(item) == "table" and item.rel or nil
+		local bestPart, bestDist = nil, math.huge
+		for _, d in ipairs(model:GetDescendants()) do
+			if d:IsA("BasePart") and not used[d] and not isSeatPart(d) then
+				if targetName and d.Name ~= targetName then continue end
+				if type(relArr) == "table" and #relArr == 3 then
+					local expectedRel = Vector3.new(relArr[1] or 0, relArr[2] or 0, relArr[3] or 0)
+					local dist = (rootCF:PointToObjectSpace(d.Position) - expectedRel).Magnitude
+					if dist < bestDist and dist <= 2.5 then bestDist = dist; bestPart = d end
+				elseif not bestPart then
+					bestPart = d; break
+				end
+			end
+		end
+		if bestPart then
+			used[bestPart] = true
+			entry.cones[bestPart] = true
+			entry.coneSides[bestPart] = mode
+		end
+	end
+end
+
+local function serializeSubsForCurrentPlace()
+	local list = {}
+	for _, s in ipairs(state.subs) do
+		if s.model and s.model.Parent then
+			local anchor = getAnchorPart(s.model)
+			local realCF = (anchor and anchor.CFrame) or s.cf or CFrame.identity
+			s.cf = realCF
+			local coneMap = collectMarkedConesForSub(s)
+			if #coneMap == 0 then coneMap = findFallbackConesFromOtherSubs(s, s.assetId) end
+			table.insert(list, {
+				assetId = s.assetId or extractAssetId(state.assetId),
+				cf = cfToComponents(realCF),
+				rot = { s.pitch or 0, s.yaw or 0, s.roll or 0 },
+				scale = s.scale or 1.0,
+				soundId = s.soundId or "",
+				volume = s.volume or state.volume,
+				bassGain = math.max(0, s.bassGain or state.bassGain),
+				distortion = s.distortion or state.distortion,
+				effectsWork = s.effectsWork ~= false,
+				selected = s.selected == true,
+				cones = coneMap,
+			})
+		end
+	end
+	return list
+end
+
+local function serializeVusForCurrentPlace()
+	local list = {}
+	for _, vu in ipairs(state.vuMeters) do
+		if vu.model and vu.model.Parent then
+			local anchor = getAnchorPart(vu.model)
+			local realCF = (anchor and anchor.CFrame) or vu.cf or CFrame.identity
+			vu.cf = realCF
+			local detectIds = {}
+			for _, s in ipairs(state.subs) do
+				if vu.detectSubs[s] ~= false then table.insert(detectIds, s.id) end
+			end
+			table.insert(list, {
+				name = vu.name,
+				cf = cfToComponents(realCF),
+				rot = { vu.pitch or 0, vu.yaw or 0, vu.roll or 0 },
+				scale = vu.scale or 1.0,
+				detectSubIds = detectIds,
+			})
+		end
+	end
+	return list
+end
+
+local function loadSavedConfig()
+	if typeof(isfile) == "function" and typeof(readfile) == "function" and isfile(SAVE_FILE) then
+		local ok, decoded = pcall(function() return HttpService:JSONDecode(readfile(SAVE_FILE)) end)
+		if ok and type(decoded) == "table" then
+			state.assetId = tostring(decoded.assetId or "")
+			state.soundId = tostring(decoded.soundId or "")
+			state.detectKeyword = tostring(decoded.detectKeyword or "jbl")
+			state.volume = tonumber(decoded.volume) or DEFAULTS.volume
+			state.bassGain = math.clamp(tonumber(decoded.bassGain) or DEFAULTS.bassGain, 0, 24)
+			state.distortion = math.clamp(tonumber(decoded.distortion) or DEFAULTS.distortion, 0, 0.95)
+			state.shakeSensitivity = tonumber(decoded.shakeSensitivity) or DEFAULTS.shakeSensitivity
+			state.speakerKickPower = math.clamp(tonumber(decoded.speakerKickPower) or DEFAULTS.speakerKickPower, 0.05, 2.5)
+			state.scale = math.clamp(tonumber(decoded.scale) or DEFAULTS.scale, 0.2, 5.0)
+			state.shakeEnabled = decoded.shakeEnabled ~= false
+			state.fovScaleEnabled = decoded.fovScaleEnabled ~= false
+			state.bassBlurEnabled = decoded.bassBlurEnabled ~= false
+			state.subBoosterEnabled = decoded.subBoosterEnabled ~= false
+			state.speakerKickEnabled = decoded.speakerKickEnabled ~= false
+			state.showMeSub = decoded.showMeSub ~= false
+			state.dotAutoHide = decoded.dotAutoHide == true
+			if type(decoded.assetPresets) == "table" then state.assetPresets = decoded.assetPresets end
+			if type(decoded.conePresetsByAsset) == "table" then state.conePresetsByAsset = decoded.conePresetsByAsset end
+			if type(decoded.savedSubsByPlace) == "table" then state.savedSubsByPlace = decoded.savedSubsByPlace end
+			if type(decoded.savedVusByPlace) == "table" then state.savedVusByPlace = decoded.savedVusByPlace end
+		end
+	end
+end
+
+local function saveConfigForever()
+	if typeof(writefile) ~= "function" then return false end
+	local cleanId = extractAssetId(state.assetId)
+	if cleanId ~= "" and not table.find(state.assetPresets, cleanId) then table.insert(state.assetPresets, cleanId) end
+	local placeKey = tostring(game.PlaceId or 0)
+	local currentPlaceSubs = serializeSubsForCurrentPlace()
+	if #currentPlaceSubs > 0 or type(state.savedSubsByPlace[placeKey]) ~= "table" then state.savedSubsByPlace[placeKey] = currentPlaceSubs end
+	local currentPlaceVus = serializeVusForCurrentPlace()
+	if #currentPlaceVus > 0 or type(state.savedVusByPlace[placeKey]) ~= "table" then state.savedVusByPlace[placeKey] = currentPlaceVus end
+	return pcall(function()
+		writefile(SAVE_FILE, HttpService:JSONEncode({
+			assetId = state.assetId, soundId = state.soundId, detectKeyword = state.detectKeyword,
+			volume = state.volume, bassGain = math.max(0, state.bassGain), distortion = state.distortion,
+			shakeSensitivity = state.shakeSensitivity, speakerKickPower = state.speakerKickPower,
+			scale = state.scale, shakeEnabled = state.shakeEnabled, fovScaleEnabled = state.fovScaleEnabled,
+			bassBlurEnabled = state.bassBlurEnabled, subBoosterEnabled = state.subBoosterEnabled,
+			speakerKickEnabled = state.speakerKickEnabled, showMeSub = state.showMeSub, dotAutoHide = state.dotAutoHide,
+			assetPresets = state.assetPresets, conePresetsByAsset = state.conePresetsByAsset,
+			savedSubsByPlace = state.savedSubsByPlace, savedVusByPlace = state.savedVusByPlace,
+		}))
+	end)
+end
+
+local function applyGlobalAudioToSubs(field, val)
+	for _, s in ipairs(state.subs) do
+		if s then
+			if field == "volume" then s.volume = val
+			elseif field == "bassGain" then local c = math.clamp(val, 0, 24); s.bassGain = c; if s.eq then s.eq.LowGain = c end
+			elseif field == "distortion" then local c = math.clamp(val, 0, 0.95); s.distortion = c; if s.dist then s.dist.Level = c end end
+		end
+	end
+end
+
+local function scanCustomMusic()
+	safeMakeFolder(CUSTOM_MUSIC_FOLDER)
+	local tracks = {}
+	if typeof(listfiles) == "function" then
+		local ok, files = pcall(listfiles, CUSTOM_MUSIC_FOLDER)
+		if ok and type(files) == "table" then
+			for _, fullPath in ipairs(files) do
+				local strPath = tostring(fullPath)
+				if hasSupportedAudioExt(strPath) then
+					table.insert(tracks, { name = string.match(strPath, "([^/\\]+)$") or strPath, path = strPath })
+				end
+			end
+		end
+	end
+	state.customTracks = tracks
+end
+
+local function findCustomTrackByName(query)
+	local q = string.lower(string.match(tostring(query or ""), "^%s*(.-)%s*$") or "")
+	if q == "" then return nil end
+	for _, track in ipairs(state.customTracks) do
+		if string.lower(track.name) == q then return track end
+	end
+	return nil
+end
+
+local function captureGeometry(model)
+	local anchor = getAnchorPart(model)
+	local sizes, offsets = {}, {}
+	if not anchor then return sizes, offsets end
+	local anchorCF = anchor.CFrame
+	for _, d in ipairs(model:GetDescendants()) do
+		if d:IsA("BasePart") and not isSeatPart(d) then
+			sizes[d] = d.Size
+			offsets[d] = anchorCF:ToObjectSpace(d.CFrame)
+		end
+	end
+	return sizes, offsets
+end
+
+local function applyScaleToModel(model, sizes, offsets, scaleVal)
+	local anchor = getAnchorPart(model)
+	if not anchor then return end
+	local anchorCF = anchor.CFrame
+	for part, origSize in pairs(sizes) do
+		if part and part.Parent then
+			part.Size = origSize * scaleVal
+			if part ~= anchor and offsets[part] then
+				local rel = offsets[part]
+				part.CFrame = anchorCF * CFrame.new(rel.Position * scaleVal) * (rel - rel.Position)
+			end
+		end
+	end
+end
+
+local function getModelCenter(model, modelCF)
+	if model and model:IsA("Model") then
+		local ok, cf = pcall(function() return model:GetBoundingBox() end)
+		if ok and cf then return cf.Position end
+	end
+	return modelCF and modelCF.Position or Vector3.zero
+end
+
+local function moveModelToCFrame(model, cf)
+	if not model then return end
+	if model:IsA("Model") then model:PivotTo(cf) elseif model:IsA("BasePart") then model.CFrame = cf end
+end
+
+local function beginGizmoCameraLock()
+	if state.isGizmoDragging then return end
+	state.isGizmoDragging = true
+	if camera then
+		state.prevCamType = camera.CameraType
+		state.lockedCamCF = camera.CFrame
+		camera.CameraType = Enum.CameraType.Scriptable
+		camera.CFrame = state.lockedCamCF
+	end
+end
+
+local function endGizmoCameraLock()
+	if not state.isGizmoDragging then return end
+	state.isGizmoDragging = false
+	if camera and state.prevCamType then camera.CameraType = state.prevCamType end
+	state.prevCamType, state.lockedCamCF = nil, nil
+end
+
+local function captureOrigVisuals(model)
+	local vis = {}
+	if not model then return vis end
+	for _, d in ipairs(model:GetDescendants()) do
+		if d:IsA("BasePart") and not isSeatPart(d) then
+			vis[d] = { transparency = d.Transparency, material = d.Material }
+		end
+	end
+	return vis
+end
+
+local function applyShowMeSub(entry, show)
+	if not entry or not entry.model then return end
+	entry.origVisuals = entry.origVisuals or captureOrigVisuals(entry.model)
+	for _, d in ipairs(entry.model:GetDescendants()) do
+		if d:IsA("BasePart") then
+			if isSeatPart(d) then
+				d.Transparency = 1; d.LocalTransparencyModifier = 1; d.CanCollide = false; d.CanQuery = false
+			elseif show then
+				d.LocalTransparencyModifier = 0; d.Transparency = 0
+				if d.Material == Enum.Material.ForceField then d.Material = Enum.Material.SmoothPlastic end
+			else
+				local vis = entry.origVisuals[d]
+				d.LocalTransparencyModifier = 0; d.Transparency = vis and vis.transparency or 0
+				if vis then d.Material = vis.material end
+			end
+		end
+	end
+end
+
+local function getAutoAxis(part, modelCF, model)
+	if part and part:IsA("BasePart") then
+		local center = getModelCenter(model, modelCF)
+		local outward = part.Position - center
+		outward = outward.Magnitude < 1e-4 and (modelCF and modelCF.LookVector or Vector3.new(0, 0, -1)) or outward.Unit
+		local cf = part.CFrame
+		local candidates = { cf.LookVector, -cf.LookVector, cf.RightVector, -cf.RightVector, cf.UpVector, -cf.UpVector }
+		local bestAxis, bestDot = outward, -2
+		for _, axis in ipairs(candidates) do
+			local d = axis:Dot(outward)
+			if d > bestDot then bestDot = d; bestAxis = axis end
+		end
+		return bestAxis.Unit
+	end
+	return modelCF and modelCF.LookVector or Vector3.new(0, 0, -1)
+end
+
+local function sideToVector(side, modelCF, part, model)
+	if side == "AUTO" then return getAutoAxis(part, modelCF, model), "AUTO" end
+	local lv = modelCF and modelCF.LookVector or Vector3.new(0, 0, -1)
+	local fwd = Vector3.new(lv.X, 0, lv.Z)
+	fwd = fwd.Magnitude > 0.05 and fwd.Unit or Vector3.new(0, 0, -1)
+	local right = Vector3.new(0, 1, 0):Cross(fwd)
+	right = right.Magnitude > 0.05 and right.Unit or Vector3.new(1, 0, 0)
+	if side == "BACK" then return -fwd, "BACK" end
+	if side == "RIGHT" then return right, "RIGHT" end
+	if side == "LEFT" then return -right, "LEFT" end
+	if side == "UP" then return Vector3.new(0, 1, 0), "UP" end
+	if side == "DOWN" then return Vector3.new(0, -1, 0), "DOWN" end
+	if side == "SEAT" then return Vector3.new(0, 1, 0), "SEAT" end
+	return fwd, "FRONT"
+end
+
+local function resolveMusicTarget(rawMusic)
+	local raw = tostring(rawMusic or "")
+	local custom = findCustomTrackByName(raw)
+	if custom and typeof(getcustomasset) == "function" then
+		local ok, url = pcall(getcustomasset, custom.path)
+		if ok and url then return url, custom.name end
+	end
+	local id = string.match(raw, "%d+")
+	if id then return "rbxassetid://" .. id, id end
+	return nil, nil
+end
+
+local function playSyncedOnSubs(targets, soundUrl, displayId)
+	if not targets or #targets == 0 or not soundUrl then return end
+	local valid = {}
+	for _, s in ipairs(targets) do
+		if s and s.sound then
+			s.sound:Stop(); s.soundId = displayId or s.soundId; s.sound.SoundId = soundUrl; s.sound.TimePosition = 0
+			if s.eq then s.eq.LowGain = math.clamp(s.bassGain or state.bassGain, 0, 24) end
+			if s.dist then s.dist.Level = s.distortion or state.distortion end
+			table.insert(valid, s)
+		end
+	end
+	if #valid == 0 then return end
+	task.spawn(function()
+		local startWait = os.clock()
+		while (os.clock() - startWait) < 2.5 do
+			local allReady = true
+			for _, s in ipairs(valid) do if s.sound and not s.sound.IsLoaded then allReady = false; break end end
+			if allReady then break end
+			task.wait(0.05)
+		end
+		for _, s in ipairs(valid) do if s.sound then s.sound.TimePosition = 0; s.sound:Play() end end
+	end)
+end
+
+local oldBlur = Lighting:FindFirstChild("ToolBass_BassBlur"); if oldBlur then oldBlur:Destroy() end
+local bassBlur = Instance.new("BlurEffect"); bassBlur.Name = "ToolBass_BassBlur"; bassBlur.Size = 0; bassBlur.Enabled = state.bassBlurEnabled; bassBlur.Parent = Lighting
+
+local function getTopGuiParent()
+	if typeof(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and hui then return hui end
+	end
+	local okCore = pcall(function() local test = Instance.new("Folder"); test.Parent = CoreGui; test:Destroy() end)
+	return okCore and CoreGui or playerGui
+end
+
+local guiParent = getTopGuiParent()
+local oldGui = guiParent:FindFirstChild("UniversalToolBass_GUI"); if oldGui then oldGui:Destroy() end
+local oldPlayerGui = playerGui:FindFirstChild("UniversalToolBass_GUI"); if oldPlayerGui then oldPlayerGui:Destroy() end
+
+local gui = Instance.new("ScreenGui"); gui.Name = "UniversalToolBass_GUI"; gui.ResetOnSpawn = false; gui.IgnoreGuiInset = true; gui.DisplayOrder = 999999; gui.ZIndexBehavior = Enum.ZIndexBehavior.Global; gui.Parent = guiParent
+
+local coneHighlight = Instance.new("Highlight"); coneHighlight.Name = "ToolBass_ConeHighlight"; coneHighlight.FillColor = Color3.fromRGB(255, 220, 60); coneHighlight.OutlineColor = Color3.fromRGB(255, 255, 255); coneHighlight.FillTransparency = 0.45; coneHighlight.OutlineTransparency = 0; coneHighlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop; coneHighlight.Enabled = false; coneHighlight.Parent = gui
+local highlightedPart = nil
+local function highlightPart(part)
+	highlightedPart = part
+	if part and part:IsA("BasePart") then coneHighlight.Adornee = part; coneHighlight.Enabled = true
+	else coneHighlight.Adornee = nil; coneHighlight.Enabled = false end
+end
+
+local centerDot = Instance.new("Frame"); centerDot.Name = "ToolBass_CenterDot"; centerDot.Size = UDim2.fromOffset(12, 12); centerDot.AnchorPoint = Vector2.new(0.5, 0.5); centerDot.Position = UDim2.fromScale(0.5, 0.5); centerDot.BackgroundColor3 = Color3.fromRGB(90, 255, 150); centerDot.BorderSizePixel = 2; centerDot.BorderColor3 = Color3.new(0, 0, 0); centerDot.ZIndex = 50; centerDot.Visible = false; centerDot.Parent = gui
+Instance.new("UICorner", centerDot).CornerRadius = UDim.new(1, 0)
+
+local main = Instance.new("Frame"); main.Size = UDim2.fromOffset(326, 560); main.Position = UDim2.fromOffset(16, 16); main.BackgroundColor3 = Color3.fromRGB(18, 20, 24); main.ZIndex = 100; main.Active = true; main.Draggable = true; main.Parent = gui
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 10)
+
+local title = Instance.new("TextLabel"); title.Size = UDim2.new(1, -66, 0, 26); title.Position = UDim2.fromOffset(8, 6); title.BackgroundTransparency = 1; title.Text = "TOOLBASS"; title.TextColor3 = Color3.fromRGB(90, 255, 150); title.Font = Enum.Font.GothamBold; title.TextSize = 15; title.TextXAlignment = Enum.TextXAlignment.Left; title.ZIndex = 102; title.Parent = main
+
+local collapseBtn = Instance.new("TextButton"); collapseBtn.Size = UDim2.fromOffset(48, 28); collapseBtn.Position = UDim2.new(1, -56, 0, 6); collapseBtn.BackgroundColor3 = Color3.fromRGB(45, 52, 65); collapseBtn.TextColor3 = Color3.new(1, 1, 1); collapseBtn.Text = "MIN"; collapseBtn.Font = Enum.Font.GothamBold; collapseBtn.TextSize = 11; collapseBtn.ZIndex = 103; collapseBtn.Parent = main
+Instance.new("UICorner", collapseBtn).CornerRadius = UDim.new(0, 6)
+
+local body = Instance.new("ScrollingFrame"); body.Size = UDim2.new(1, -4, 1, -38); body.Position = UDim2.fromOffset(2, 36); body.BackgroundTransparency = 1; body.ScrollBarThickness = 6; body.ScrollingDirection = Enum.ScrollingDirection.Y; body.ElasticBehavior = Enum.ElasticBehavior.WhenScrollable; body.CanvasSize = UDim2.fromOffset(0, 955); body.ZIndex = 101; body.Parent = main
+
+local function makeBox(placeholder, y, defaultText)
+	local tb = Instance.new("TextBox"); tb.Size = UDim2.new(1, -18, 0, 25); tb.Position = UDim2.fromOffset(8, y); tb.BackgroundColor3 = Color3.fromRGB(30, 33, 40); tb.TextColor3 = Color3.new(1, 1, 1); tb.PlaceholderText = placeholder; tb.Text = defaultText or ""; tb.Font = Enum.Font.Gotham; tb.TextSize = 12; tb.ClearTextOnFocus = false; tb.ZIndex = 105; tb.Parent = body
+	Instance.new("UICorner", tb).CornerRadius = UDim.new(0, 6); return tb
+end
+
+local function makeBtn(text, y, color)
+	local btn = Instance.new("TextButton"); btn.Size = UDim2.new(1, -18, 0, 25); btn.Position = UDim2.fromOffset(8, y); btn.BackgroundColor3 = color or Color3.fromRGB(45, 52, 65); btn.TextColor3 = Color3.new(1, 1, 1); btn.Text = text; btn.Font = Enum.Font.GothamBold; btn.TextSize = 11; btn.ZIndex = 105; btn.Parent = body
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6); return btn
+end
+
+local activeSlider = nil
+local sliderSetters = {}
+local textStockSetters = {}
+
+local function syncTextStockFromState()
+	for k, fn in pairs(textStockSetters) do
+		if state[k] ~= nil then fn(state[k]) end
+	end
+end
+
+local function makeSlider(key, labelText, y, minVal, maxVal, initialVal, fmt, onChanged)
+	local container = Instance.new("Frame"); container.Size = UDim2.new(1, -18, 0, 34); container.Position = UDim2.fromOffset(8, y); container.BackgroundColor3 = Color3.fromRGB(26, 29, 36); container.ZIndex = 104; container.Parent = body
+	Instance.new("UICorner", container).CornerRadius = UDim.new(0, 6)
+	local lbl = Instance.new("TextLabel"); lbl.Size = UDim2.new(1, -12, 0, 15); lbl.Position = UDim2.fromOffset(6, 2); lbl.BackgroundTransparency = 1; lbl.TextColor3 = Color3.fromRGB(220, 225, 235); lbl.Font = Enum.Font.GothamBold; lbl.TextSize = 11; lbl.TextXAlignment = Enum.TextXAlignment.Left; lbl.ZIndex = 105; lbl.Parent = container
+	local track = Instance.new("TextButton"); track.Size = UDim2.new(1, -16, 0, 10); track.Position = UDim2.fromOffset(8, 20); track.BackgroundColor3 = Color3.fromRGB(50, 56, 68); track.Text = ""; track.AutoButtonColor = false; track.ZIndex = 106; track.Parent = container
+	Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+	local fill = Instance.new("Frame"); fill.Size = UDim2.new(0, 0, 1, 0); fill.BackgroundColor3 = Color3.fromRGB(90, 255, 150); fill.BorderSizePixel = 0; fill.ZIndex = 107; fill.Parent = track
+	Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
+	local function setFromValue(val)
+		local clamped = math.clamp(val, minVal, maxVal)
+		local alpha = (clamped - minVal) / math.max(maxVal - minVal, 1e-5)
+		fill.Size = UDim2.new(alpha, 0, 1, 0)
+		lbl.Text = string.format("%s: " .. fmt, labelText, clamped)
+		onChanged(clamped)
+	end
+	local function updateFromScreenX(x)
+		local alpha = math.clamp((x - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
+		setFromValue(minVal + (maxVal - minVal) * alpha)
+	end
+	track.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			activeSlider = updateFromScreenX; main.Draggable = false; body.ScrollingEnabled = false; updateFromScreenX(input.Position.X)
+		end
+	end)
+	if key then sliderSetters[key] = setFromValue end
+	setFromValue(initialVal)
+end
+
+loadSavedConfig()
+scanCustomMusic()
+
+local assetBox = makeBox("Toolbox Asset ID", 0, state.assetId)
+local keywordBox = makeBox("Keyword filter (unused)", 27, state.detectKeyword)
+local ghostBtn = makeBtn("Spawn Ghost (Green Preview)", 54, Color3.fromRGB(28, 120, 65))
+local pasteBtn = makeBtn("Paste Sub", 82, Color3.fromRGB(40, 110, 200))
+local editSubBtn = makeBtn("Edit Sub", 110, Color3.fromRGB(165, 115, 30))
+
+local copySubBtn = Instance.new("TextButton"); copySubBtn.Size = UDim2.new(1, -94, 0, 25); copySubBtn.Position = UDim2.fromOffset(8, 138); copySubBtn.BackgroundColor3 = Color3.fromRGB(60, 120, 175); copySubBtn.TextColor3 = Color3.new(1, 1, 1); copySubBtn.Text = "Copy Sub"; copySubBtn.Font = Enum.Font.GothamBold; copySubBtn.TextSize = 11; copySubBtn.ZIndex = 105; copySubBtn.Parent = body; Instance.new("UICorner", copySubBtn).CornerRadius = UDim.new(0, 6)
+local copySideBtn = Instance.new("TextButton"); copySideBtn.Size = UDim2.fromOffset(78, 25); copySideBtn.Position = UDim2.new(1, -84, 0, 138); copySideBtn.BackgroundColor3 = Color3.fromRGB(45, 58, 78); copySideBtn.TextColor3 = Color3.fromRGB(90, 255, 150); copySideBtn.Text = COPY_SIDES[state.copySideIndex]; copySideBtn.Font = Enum.Font.GothamBold; copySideBtn.TextSize = 10; copySideBtn.ZIndex = 105; copySideBtn.Parent = body; Instance.new("UICorner", copySideBtn).CornerRadius = UDim.new(0, 6)
+
+local spawnVuBtn = Instance.new("TextButton"); spawnVuBtn.Size = UDim2.new(0.5, -11, 0, 25); spawnVuBtn.Position = UDim2.fromOffset(8, 166); spawnVuBtn.BackgroundColor3 = Color3.fromRGB(32, 110, 135); spawnVuBtn.TextColor3 = Color3.new(1, 1, 1); spawnVuBtn.Text = "Spawn Ghost VU"; spawnVuBtn.Font = Enum.Font.GothamBold; spawnVuBtn.TextSize = 10; spawnVuBtn.ZIndex = 105; spawnVuBtn.Parent = body; Instance.new("UICorner", spawnVuBtn).CornerRadius = UDim.new(0, 6)
+local pasteVuBtn = Instance.new("TextButton"); pasteVuBtn.Size = UDim2.new(0.5, -11, 0, 25); pasteVuBtn.Position = UDim2.new(0.5, 3, 0, 166); pasteVuBtn.BackgroundColor3 = Color3.fromRGB(55, 95, 185); pasteVuBtn.TextColor3 = Color3.new(1, 1, 1); pasteVuBtn.Text = "Paste VU"; pasteVuBtn.Font = Enum.Font.GothamBold; pasteVuBtn.TextSize = 10; pasteVuBtn.ZIndex = 105; pasteVuBtn.Parent = body; Instance.new("UICorner", pasteVuBtn).CornerRadius = UDim.new(0, 6)
+
+local editVuBtn = makeBtn("Edit VU", 194, Color3.fromRGB(165, 115, 30))
+local textStockBtn = makeBtn("Text Stock", 222, Color3.fromRGB(75, 95, 145))
+local vuListBtn = makeBtn("VU Subs List (0 VUs)", 250, Color3.fromRGB(48, 72, 112))
+local showMeSubBtn = makeBtn("Show Me Sub: " .. (state.showMeSub and "ON" or "OFF"), 278, Color3.fromRGB(35, 130, 105))
+local deleteBtn = makeBtn("Delete Selected Subs", 306, Color3.fromRGB(145, 38, 45))
+
+local soundBox = makeBox("Sound ID or .mp3 / .m4a", 335, state.soundId)
+local playSoundBtn = makeBtn("Play on Selected Subs (SYNC)", 363, Color3.fromRGB(70, 55, 140))
+local stopMusicBtn = makeBtn("Stop Music", 391, Color3.fromRGB(130, 48, 56))
+
+makeSlider("scale", "Scale", 420, 0.2, 5.0, state.scale, "%.2fx", function(v)
+	state.scale = v
+	if state.isPlacingVu and state.ghostVu and state.ghostVuBaseSizes and state.ghostVuBaseOffsets then
+		state.vuScale = v; applyScaleToModel(state.ghostVu, state.ghostVuBaseSizes, state.ghostVuBaseOffsets, state.vuScale)
+	elseif state.ghostSub and state.ghostBaseSizes and state.ghostBaseOffsets then
+		applyScaleToModel(state.ghostSub, state.ghostBaseSizes, state.ghostBaseOffsets, state.scale)
+	end
+	if textStockSetters.scale then textStockSetters.scale(v) end
+end)
+makeSlider("volume", "Volume (All)", 457, 0, 10, state.volume, "%.2f", function(v) state.volume = v; applyGlobalAudioToSubs("volume", v); if textStockSetters.volume then textStockSetters.volume(v) end end)
+makeSlider("bassGain", "Bass Gain (All)", 494, 0, 24, math.max(0, state.bassGain), "%.1f dB", function(v) state.bassGain = v; applyGlobalAudioToSubs("bassGain", v); if textStockSetters.bassGain then textStockSetters.bassGain(v) end end)
+makeSlider("distortion", "Distortion (All)", 531, 0, 0.95, state.distortion, "%.2f", function(v) state.distortion = v; applyGlobalAudioToSubs("distortion", v); if textStockSetters.distortion then textStockSetters.distortion(v) end end)
+makeSlider("shakeSensitivity", "Shake Sensitivity", 568, 0, 3, state.shakeSensitivity, "%.2f", function(v) state.shakeSensitivity = v; if textStockSetters.shakeSensitivity then textStockSetters.shakeSensitivity(v) end end)
+makeSlider("speakerKickPower", "Cone Kick Power", 605, 0.05, 2.5, state.speakerKickPower, "%.2f", function(v) state.speakerKickPower = v; if textStockSetters.speakerKickPower then textStockSetters.speakerKickPower(v) end end)
+
+local conesBtn = makeBtn("Select Cones (Manual)", 643, Color3.fromRGB(45, 115, 100))
+local speakerKickBtn = makeBtn("Cone Kick: " .. (state.speakerKickEnabled and "ON" or "OFF"), 670, Color3.fromRGB(35, 120, 95))
+local dotAutoBtn = makeBtn("Dot Auto-Hide: " .. (state.dotAutoHide and "ON" or "OFF"), 697, Color3.fromRGB(38, 95, 120))
+local shakeBtn = makeBtn("Beat Shake: " .. (state.shakeEnabled and "ON" or "OFF"), 724, Color3.fromRGB(90, 70, 35))
+local fovScaleBtn = makeBtn("FOV Scale: " .. (state.fovScaleEnabled and "ON" or "OFF"), 751, Color3.fromRGB(115, 65, 135))
+local bassBlurBtn = makeBtn("Bass Blur: " .. (state.bassBlurEnabled and "ON" or "OFF"), 778, Color3.fromRGB(65, 95, 145))
+local subBoosterBtn = makeBtn("Sub Booster: " .. (state.subBoosterEnabled and "ON" or "OFF"), 805, state.subBoosterEnabled and Color3.fromRGB(35, 145, 85) or Color3.fromRGB(95, 45, 55))
+local subsBtn = makeBtn("Select Subs (0 active)", 832, Color3.fromRGB(52, 78, 105))
+local resetSlidersBtn = makeBtn("Reset Sliders", 859, Color3.fromRGB(95, 85, 45))
+
+local saveBtn = Instance.new("TextButton"); saveBtn.Size = UDim2.new(1, -54, 0, 25); saveBtn.Position = UDim2.fromOffset(8, 886); saveBtn.BackgroundColor3 = Color3.fromRGB(140, 45, 75); saveBtn.TextColor3 = Color3.new(1, 1, 1); saveBtn.Text = "Save Forever (Delta)"; saveBtn.Font = Enum.Font.GothamBold; saveBtn.TextSize = 11; saveBtn.ZIndex = 105; saveBtn.Parent = body; Instance.new("UICorner", saveBtn).CornerRadius = UDim.new(0, 6)
+local saveListBtn = Instance.new("TextButton"); saveListBtn.Size = UDim2.fromOffset(38, 25); saveListBtn.Position = UDim2.new(1, -44, 0, 886); saveListBtn.BackgroundColor3 = Color3.fromRGB(65, 75, 95); saveListBtn.TextColor3 = Color3.new(1, 1, 1); saveListBtn.Text = "LIST"; saveListBtn.Font = Enum.Font.GothamBold; saveListBtn.TextSize = 10; saveListBtn.ZIndex = 105; saveListBtn.Parent = body; Instance.new("UICorner", saveListBtn).CornerRadius = UDim.new(0, 6)
+
+local customPlayBtn = makeBtn("Custom Play Music", 916, Color3.fromRGB(25, 130, 150))
+customPlayBtn.Visible = (#state.customTracks > 0)
+body.CanvasSize = UDim2.fromOffset(0, customPlayBtn.Visible and 952 or 924)
+
+-- Окно Text Stock
+local textStockWindow = Instance.new("Frame"); textStockWindow.Size = UDim2.fromOffset(272, 316); textStockWindow.Position = UDim2.fromOffset(664, 16); textStockWindow.BackgroundColor3 = Color3.fromRGB(20, 23, 29); textStockWindow.ZIndex = 175; textStockWindow.Visible = false; textStockWindow.Active = true; textStockWindow.Draggable = true; textStockWindow.Parent = gui; Instance.new("UICorner", textStockWindow).CornerRadius = UDim.new(0, 10)
+local textStockHeader = Instance.new("TextLabel"); textStockHeader.Size = UDim2.new(1, -44, 0, 24); textStockHeader.Position = UDim2.fromOffset(8, 4); textStockHeader.BackgroundTransparency = 1; textStockHeader.Text = "TEXT STOCK"; textStockHeader.TextColor3 = Color3.fromRGB(90, 255, 150); textStockHeader.Font = Enum.Font.GothamBold; textStockHeader.TextSize = 12; textStockHeader.TextXAlignment = Enum.TextXAlignment.Left; textStockHeader.ZIndex = 176; textStockHeader.Parent = textStockWindow
+local textStockCloseBtn = Instance.new("TextButton"); textStockCloseBtn.Size = UDim2.fromOffset(28, 22); textStockCloseBtn.Position = UDim2.new(1, -34, 0, 5); textStockCloseBtn.BackgroundColor3 = Color3.fromRGB(130, 48, 56); textStockCloseBtn.TextColor3 = Color3.new(1, 1, 1); textStockCloseBtn.Text = "X"; textStockCloseBtn.Font = Enum.Font.GothamBold; textStockCloseBtn.TextSize = 11; textStockCloseBtn.ZIndex = 177; textStockCloseBtn.Parent = textStockWindow; Instance.new("UICorner", textStockCloseBtn).CornerRadius = UDim.new(0, 5)
+textStockCloseBtn.MouseButton1Click:Connect(function() textStockWindow.Visible = false end)
+
+local function makeStockRow(key, label, y, minVal, maxVal, fmt, onApply)
+	local row = Instance.new("Frame"); row.Size = UDim2.new(1, -16, 0, 36); row.Position = UDim2.fromOffset(8, y); row.BackgroundColor3 = Color3.fromRGB(28, 32, 40); row.ZIndex = 176; row.Parent = textStockWindow; Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+	local lbl = Instance.new("TextLabel"); lbl.Size = UDim2.new(0.54, -6, 1, 0); lbl.Position = UDim2.fromOffset(6, 0); lbl.BackgroundTransparency = 1; lbl.Text = label; lbl.TextColor3 = Color3.fromRGB(220, 225, 235); lbl.Font = Enum.Font.GothamBold; lbl.TextSize = 11; lbl.TextXAlignment = Enum.TextXAlignment.Left; lbl.ZIndex = 177; lbl.Parent = row
+	local box = Instance.new("TextBox"); box.Size = UDim2.new(0.44, -4, 0, 24); box.Position = UDim2.new(0.55, 0, 0.5, -12); box.BackgroundColor3 = Color3.fromRGB(18, 20, 25); box.TextColor3 = Color3.fromRGB(90, 255, 150); box.Font = Enum.Font.GothamBold; box.TextSize = 11; box.ClearTextOnFocus = false; box.ZIndex = 178; box.Parent = row; Instance.new("UICorner", box).CornerRadius = UDim.new(0, 5)
+	box.FocusLost:Connect(function()
+		local n = tonumber(box.Text); if not n or n ~= n then return end
+		local clamped = math.clamp(n, minVal, maxVal)
+		box.Text = string.format(fmt, clamped)
+		if sliderSetters[key] then sliderSetters[key](clamped) end
+		onApply(clamped)
+	end)
+	textStockSetters[key] = function(val) box.Text = string.format(fmt, math.clamp(val, minVal, maxVal)) end
+	textStockSetters[key](state[key] or minVal)
+end
+
+makeStockRow("scale", "Scale", 34, 0.2, 5.0, "%.2f", function(v)
+	state.scale = v
+	if state.isPlacingVu and state.ghostVu and state.ghostVuBaseSizes and state.ghostVuBaseOffsets then state.vuScale = v; applyScaleToModel(state.ghostVu, state.ghostVuBaseSizes, state.ghostVuBaseOffsets, state.vuScale)
+	elseif state.ghostSub and state.ghostBaseSizes and state.ghostBaseOffsets then applyScaleToModel(state.ghostSub, state.ghostBaseSizes, state.ghostBaseOffsets, state.scale) end
+end)
+makeStockRow("volume", "Volume (All)", 76, 0, 10, "%.2f", function(v) state.volume = v; applyGlobalAudioToSubs("volume", v) end)
+makeStockRow("bassGain", "Bass Gain (All)", 118, 0, 24, "%.1f", function(v) state.bassGain = v; applyGlobalAudioToSubs("bassGain", v) end)
+makeStockRow("distortion", "Distortion (All)", 160, 0, 0.95, "%.2f", function(v) state.distortion = v; applyGlobalAudioToSubs("distortion", v) end)
+makeStockRow("shakeSensitivity", "Shake Sensitivity", 202, 0, 3, "%.2f", function(v) state.shakeSensitivity = v end)
+makeStockRow("speakerKickPower", "Cone Kick Power", 244, 0.05, 2.5, "%.2f", function(v) state.speakerKickPower = v end)
+textStockBtn.MouseButton1Click:Connect(function() syncTextStockFromState(); textStockWindow.Visible = not textStockWindow.Visible end)
+
+-- Остальные окна
+local vuWindow = Instance.new("Frame"); vuWindow.Size = UDim2.fromOffset(275, 250); vuWindow.Position = UDim2.fromOffset(352, 496); vuWindow.BackgroundColor3 = Color3.fromRGB(20, 23, 29); vuWindow.ZIndex = 165; vuWindow.Visible = false; vuWindow.Active = true; vuWindow.Draggable = true; vuWindow.Parent = gui; Instance.new("UICorner", vuWindow).CornerRadius = UDim.new(0, 10)
+local vuHeader = Instance.new("TextLabel"); vuHeader.Size = UDim2.new(1, -42, 0, 24); vuHeader.Position = UDim2.fromOffset(8, 4); vuHeader.BackgroundTransparency = 1; vuHeader.Text = "VU SUBS DETECTOR"; vuHeader.TextColor3 = Color3.fromRGB(90, 255, 150); vuHeader.Font = Enum.Font.GothamBold; vuHeader.TextSize = 11; vuHeader.TextXAlignment = Enum.TextXAlignment.Left; vuHeader.ZIndex = 166; vuHeader.Parent = vuWindow
+local vuCloseBtn = Instance.new("TextButton"); vuCloseBtn.Size = UDim2.fromOffset(28, 22); vuCloseBtn.Position = UDim2.new(1, -34, 0, 5); vuCloseBtn.BackgroundColor3 = Color3.fromRGB(130, 48, 56); vuCloseBtn.TextColor3 = Color3.new(1, 1, 1); vuCloseBtn.Text = "X"; vuCloseBtn.Font = Enum.Font.GothamBold; vuCloseBtn.TextSize = 11; vuCloseBtn.ZIndex = 167; vuCloseBtn.Parent = vuWindow; Instance.new("UICorner", vuCloseBtn).CornerRadius = UDim.new(0, 5)
+local vuSelectorBar = Instance.new("ScrollingFrame"); vuSelectorBar.Size = UDim2.new(1, -12, 0, 30); vuSelectorBar.Position = UDim2.fromOffset(6, 30); vuSelectorBar.BackgroundTransparency = 1; vuSelectorBar.ScrollBarThickness = 3; vuSelectorBar.ScrollingDirection = Enum.ScrollingDirection.X; vuSelectorBar.AutomaticCanvasSize = Enum.AutomaticSize.X; vuSelectorBar.CanvasSize = UDim2.fromOffset(0, 0); vuSelectorBar.ZIndex = 166; vuSelectorBar.Parent = vuWindow
+local vuSelectorLayout = Instance.new("UIListLayout", vuSelectorBar); vuSelectorLayout.FillDirection = Enum.FillDirection.Horizontal; vuSelectorLayout.Padding = UDim.new(0, 5)
+local vuSubsScroll = Instance.new("ScrollingFrame"); vuSubsScroll.Size = UDim2.new(1, -12, 1, -68); vuSubsScroll.Position = UDim2.fromOffset(6, 62); vuSubsScroll.BackgroundTransparency = 1; vuSubsScroll.ScrollBarThickness = 5; vuSubsScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y; vuSubsScroll.CanvasSize = UDim2.fromOffset(0, 0); vuSubsScroll.ZIndex = 166; vuSubsScroll.Parent = vuWindow; Instance.new("UIListLayout", vuSubsScroll).Padding = UDim.new(0, 5)
+
+local savedAssetsWindow = Instance.new("Frame"); savedAssetsWindow.Size = UDim2.fromOffset(250, 190); savedAssetsWindow.Position = UDim2.fromOffset(352, 648); savedAssetsWindow.BackgroundColor3 = Color3.fromRGB(20, 23, 29); savedAssetsWindow.ZIndex = 155; savedAssetsWindow.Visible = false; savedAssetsWindow.Active = true; savedAssetsWindow.Draggable = true; savedAssetsWindow.Parent = gui; Instance.new("UICorner", savedAssetsWindow).CornerRadius = UDim.new(0, 10)
+local savedAssetsScroll = Instance.new("ScrollingFrame"); savedAssetsScroll.Size = UDim2.new(1, -10, 1, -10); savedAssetsScroll.Position = UDim2.fromOffset(5, 5); savedAssetsScroll.BackgroundTransparency = 1; savedAssetsScroll.ScrollBarThickness = 5; savedAssetsScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y; savedAssetsScroll.CanvasSize = UDim2.fromOffset(0, 0); savedAssetsScroll.ZIndex = 156; savedAssetsScroll.Parent = savedAssetsWindow; Instance.new("UIListLayout", savedAssetsScroll).Padding = UDim.new(0, 5)
+
+local studioBar = Instance.new("Frame"); studioBar.Size = UDim2.fromOffset(304, 166); studioBar.Position = UDim2.fromOffset(352, 16); studioBar.BackgroundColor3 = Color3.fromRGB(20, 23, 29); studioBar.ZIndex = 120; studioBar.Visible = false; studioBar.Active = true; studioBar.Draggable = true; studioBar.Parent = gui; Instance.new("UICorner", studioBar).CornerRadius = UDim.new(0, 10)
+local function makeStudioBtn(txt, x, y, w, color)
+	local b = Instance.new("TextButton"); b.Size = UDim2.fromOffset(w, 28); b.Position = UDim2.fromOffset(x, y); b.BackgroundColor3 = color or Color3.fromRGB(38, 42, 52); b.TextColor3 = Color3.new(1, 1, 1); b.Text = txt; b.Font = Enum.Font.GothamBold; b.TextSize = 11; b.ZIndex = 122; b.Parent = studioBar; Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6); return b
+end
+local moveToolBtn = makeStudioBtn("Move", 6, 8, 70, Color3.fromRGB(45, 135, 220))
+local rotToolBtn = makeStudioBtn("Rotate", 80, 8, 70, Color3.fromRGB(38, 42, 52))
+local scaleToolBtn = makeStudioBtn("Scale", 154, 8, 70, Color3.fromRGB(38, 42, 52))
+local resetGhostBtn = makeStudioBtn("Reset", 228, 8, 70, Color3.fromRGB(145, 85, 35))
+local pitchPlusBtn = makeStudioBtn("P +", 6, 40, 46, Color3.fromRGB(45, 52, 65)); local pitchMinusBtn = makeStudioBtn("P -", 55, 40, 46, Color3.fromRGB(45, 52, 65))
+local yawPlusBtn = makeStudioBtn("Y +", 104, 40, 46, Color3.fromRGB(45, 52, 65)); local yawMinusBtn = makeStudioBtn("Y -", 153, 40, 46, Color3.fromRGB(45, 52, 65))
+local rollPlusBtn = makeStudioBtn("R +", 202, 40, 46, Color3.fromRGB(45, 52, 65)); local rollMinusBtn = makeStudioBtn("R -", 251, 40, 47, Color3.fromRGB(45, 52, 65))
+local rotStepBox = Instance.new("TextBox"); rotStepBox.Size = UDim2.fromOffset(292, 24); rotStepBox.Position = UDim2.fromOffset(6, 72); rotStepBox.BackgroundColor3 = Color3.fromRGB(30, 33, 40); rotStepBox.TextColor3 = Color3.fromRGB(90, 255, 150); rotStepBox.PlaceholderText = "Angle step (deg)"; rotStepBox.Text = tostring(state.rotateStep); rotStepBox.Font = Enum.Font.GothamBold; rotStepBox.TextSize = 11; rotStepBox.ClearTextOnFocus = false; rotStepBox.ZIndex = 122; rotStepBox.Parent = studioBar; Instance.new("UICorner", rotStepBox).CornerRadius = UDim.new(0, 6)
+local followDotBtn = makeStudioBtn("Dot Follow: ON", 6, 102, 144, Color3.fromRGB(35, 145, 85))
+local lookYawBtn = makeStudioBtn("Look Yaw: ON", 154, 102, 144, Color3.fromRGB(35, 110, 145))
+local dragWorldBtn = makeStudioBtn("Drag: OFF", 6, 134, 292, Color3.fromRGB(38, 42, 52))
+
+local function getRotateStep()
+	local n = tonumber(rotStepBox.Text)
+	if n and n == n then state.rotateStep = n; return n end
+	return state.rotateStep or 15
+end
+local function updateStudioToolButtons()
+	moveToolBtn.BackgroundColor3 = state.studioTool == "Move" and Color3.fromRGB(45, 135, 220) or Color3.fromRGB(38, 42, 52)
+	rotToolBtn.BackgroundColor3 = state.studioTool == "Rotate" and Color3.fromRGB(45, 135, 220) or Color3.fromRGB(38, 42, 52)
+	scaleToolBtn.BackgroundColor3 = state.studioTool == "Scale" and Color3.fromRGB(45, 135, 220) or Color3.fromRGB(38, 42, 52)
+end
+
+local gizmoAnchor = Instance.new("Part"); gizmoAnchor.Name = "ToolBass_GizmoAnchor"; gizmoAnchor.Size = Vector3.new(2, 2, 2); gizmoAnchor.Transparency = 1; gizmoAnchor.Anchored = true; gizmoAnchor.CanCollide = false; gizmoAnchor.CanQuery = false; gizmoAnchor.Parent = workspace
+local ghostBox = Instance.new("SelectionBox"); ghostBox.Color3 = Color3.fromRGB(40, 255, 110); ghostBox.LineThickness = 0.08; ghostBox.Parent = gui
+local moveHandles = Instance.new("Handles"); moveHandles.Style = Enum.HandlesStyle.Movement; moveHandles.Color3 = Color3.fromRGB(90, 255, 150); moveHandles.Parent = gui
+local resizeHandles = Instance.new("Handles"); resizeHandles.Style = Enum.HandlesStyle.Resize; resizeHandles.Color3 = Color3.fromRGB(255, 195, 65); resizeHandles.Parent = gui
+local rotateHandles = Instance.new("ArcHandles"); rotateHandles.Color3 = Color3.fromRGB(90, 190, 255); rotateHandles.Parent = gui
+
+local conesWindow = Instance.new("Frame"); conesWindow.Size = UDim2.fromOffset(290, 300); conesWindow.Position = UDim2.fromOffset(352, 190); conesWindow.BackgroundColor3 = Color3.fromRGB(20, 23, 29); conesWindow.ZIndex = 140; conesWindow.Visible = false; conesWindow.Active = true; conesWindow.Draggable = true; conesWindow.Parent = gui; Instance.new("UICorner", conesWindow).CornerRadius = UDim.new(0, 10)
+local conesHeader = Instance.new("TextLabel"); conesHeader.Size = UDim2.new(1, -46, 0, 22); conesHeader.Position = UDim2.fromOffset(6, 4); conesHeader.BackgroundTransparency = 1; conesHeader.Text = "PART -> HI -> AUTO/SIDES -> SEAT"; conesHeader.TextColor3 = Color3.fromRGB(90, 255, 150); conesHeader.Font = Enum.Font.GothamBold; conesHeader.TextSize = 10; conesHeader.TextXAlignment = Enum.TextXAlignment.Left; conesHeader.ZIndex = 142; conesHeader.Parent = conesWindow
+local conesMoreBtn = Instance.new("TextButton"); conesMoreBtn.Size = UDim2.fromOffset(34, 22); conesMoreBtn.Position = UDim2.new(1, -40, 0, 4); conesMoreBtn.BackgroundColor3 = Color3.fromRGB(55, 65, 85); conesMoreBtn.TextColor3 = Color3.new(1, 1, 1); conesMoreBtn.Text = "..."; conesMoreBtn.Font = Enum.Font.GothamBold; conesMoreBtn.TextSize = 14; conesMoreBtn.ZIndex = 143; conesMoreBtn.Parent = conesWindow; Instance.new("UICorner", conesMoreBtn).CornerRadius = UDim.new(0, 6)
+local conesPresetsPanel = Instance.new("Frame"); conesPresetsPanel.Size = UDim2.new(1, -10, 0, 118); conesPresetsPanel.Position = UDim2.fromOffset(5, 28); conesPresetsPanel.BackgroundColor3 = Color3.fromRGB(15, 17, 22); conesPresetsPanel.Visible = false; conesPresetsPanel.ZIndex = 145; conesPresetsPanel.Parent = conesWindow; Instance.new("UICorner", conesPresetsPanel).CornerRadius = UDim.new(0, 6)
+local saveConePresetBtn = Instance.new("TextButton"); saveConePresetBtn.Size = UDim2.new(1, -8, 0, 22); saveConePresetBtn.Position = UDim2.fromOffset(4, 4); saveConePresetBtn.BackgroundColor3 = Color3.fromRGB(35, 130, 85); saveConePresetBtn.TextColor3 = Color3.new(1, 1, 1); saveConePresetBtn.Text = "Save Cones -> Asset ID"; saveConePresetBtn.Font = Enum.Font.GothamBold; saveConePresetBtn.TextSize = 10; saveConePresetBtn.ZIndex = 146; saveConePresetBtn.Parent = conesPresetsPanel; Instance.new("UICorner", saveConePresetBtn).CornerRadius = UDim.new(0, 5)
+local conePresetsScroll = Instance.new("ScrollingFrame"); conePresetsScroll.Size = UDim2.new(1, -8, 1, -32); conePresetsScroll.Position = UDim2.fromOffset(4, 29); conePresetsScroll.BackgroundTransparency = 1; conePresetsScroll.ScrollBarThickness = 4; conePresetsScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y; conePresetsScroll.CanvasSize = UDim2.fromOffset(0, 0); conePresetsScroll.ZIndex = 146; conePresetsScroll.Parent = conesPresetsPanel; Instance.new("UIListLayout", conePresetsScroll).Padding = UDim.new(0, 4)
+local conesScroll = Instance.new("ScrollingFrame"); conesScroll.Size = UDim2.new(1, -10, 1, -34); conesScroll.Position = UDim2.fromOffset(5, 28); conesScroll.BackgroundTransparency = 1; conesScroll.ScrollBarThickness = 5; conesScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y; conesScroll.CanvasSize = UDim2.fromOffset(0, 0); conesScroll.ZIndex = 141; conesScroll.Parent = conesWindow; Instance.new("UIListLayout", conesScroll).Padding = UDim.new(0, 5)
+
+local subsWindow = Instance.new("Frame"); subsWindow.Size = UDim2.fromOffset(265, 210); subsWindow.Position = UDim2.fromOffset(352, 496); subsWindow.BackgroundColor3 = Color3.fromRGB(20, 23, 29); subsWindow.ZIndex = 150; subsWindow.Visible = false; subsWindow.Active = true; subsWindow.Draggable = true; subsWindow.Parent = gui; Instance.new("UICorner", subsWindow).CornerRadius = UDim.new(0, 10)
+local subsScroll = Instance.new("ScrollingFrame"); subsScroll.Size = UDim2.new(1, -10, 1, -10); subsScroll.Position = UDim2.fromOffset(5, 5); subsScroll.BackgroundTransparency = 1; subsScroll.ScrollBarThickness = 5; subsScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y; subsScroll.CanvasSize = UDim2.fromOffset(0, 0); subsScroll.ZIndex = 151; subsScroll.Parent = subsWindow; Instance.new("UIListLayout", subsScroll).Padding = UDim.new(0, 6)
+
+local subMenuWindow = Instance.new("Frame"); subMenuWindow.Size = UDim2.fromOffset(268, 325); subMenuWindow.Position = UDim2.fromOffset(624, 240); subMenuWindow.BackgroundColor3 = Color3.fromRGB(20, 23, 29); subMenuWindow.ZIndex = 170; subMenuWindow.Visible = false; subMenuWindow.Active = true; subMenuWindow.Draggable = true; subMenuWindow.Parent = gui; Instance.new("UICorner", subMenuWindow).CornerRadius = UDim.new(0, 10)
+local subMenuTitle = Instance.new("TextLabel"); subMenuTitle.Size = UDim2.new(1, -46, 0, 24); subMenuTitle.Position = UDim2.fromOffset(8, 4); subMenuTitle.BackgroundTransparency = 1; subMenuTitle.Text = "SUB MENU"; subMenuTitle.TextColor3 = Color3.fromRGB(90, 255, 150); subMenuTitle.Font = Enum.Font.GothamBold; subMenuTitle.TextSize = 12; subMenuTitle.TextXAlignment = Enum.TextXAlignment.Left; subMenuTitle.ZIndex = 172; subMenuTitle.Parent = subMenuWindow
+local subMenuCloseBtn = Instance.new("TextButton"); subMenuCloseBtn.Size = UDim2.fromOffset(30, 22); subMenuCloseBtn.Position = UDim2.new(1, -36, 0, 5); subMenuCloseBtn.BackgroundColor3 = Color3.fromRGB(130, 48, 56); subMenuCloseBtn.TextColor3 = Color3.new(1, 1, 1); subMenuCloseBtn.Text = "X"; subMenuCloseBtn.Font = Enum.Font.GothamBold; subMenuCloseBtn.TextSize = 11; subMenuCloseBtn.ZIndex = 173; subMenuCloseBtn.Parent = subMenuWindow; Instance.new("UICorner", subMenuCloseBtn).CornerRadius = UDim.new(0, 5)
+local subMenuMusicBox = Instance.new("TextBox"); subMenuMusicBox.Size = UDim2.new(1, -16, 0, 24); subMenuMusicBox.Position = UDim2.fromOffset(8, 32); subMenuMusicBox.BackgroundColor3 = Color3.fromRGB(30, 33, 40); subMenuMusicBox.TextColor3 = Color3.new(1, 1, 1); subMenuMusicBox.PlaceholderText = "Sound ID or .mp3 / .m4a"; subMenuMusicBox.Text = ""; subMenuMusicBox.Font = Enum.Font.Gotham; subMenuMusicBox.TextSize = 11; subMenuMusicBox.ClearTextOnFocus = false; subMenuMusicBox.ZIndex = 172; subMenuMusicBox.Parent = subMenuWindow; Instance.new("UICorner", subMenuMusicBox).CornerRadius = UDim.new(0, 6)
+local subMenuPlayBtn = Instance.new("TextButton"); subMenuPlayBtn.Size = UDim2.new(0.5, -10, 0, 24); subMenuPlayBtn.Position = UDim2.fromOffset(8, 60); subMenuPlayBtn.BackgroundColor3 = Color3.fromRGB(70, 55, 140); subMenuPlayBtn.TextColor3 = Color3.new(1, 1, 1); subMenuPlayBtn.Text = "Play on This Sub"; subMenuPlayBtn.Font = Enum.Font.GothamBold; subMenuPlayBtn.TextSize = 10; subMenuPlayBtn.ZIndex = 172; subMenuPlayBtn.Parent = subMenuWindow; Instance.new("UICorner", subMenuPlayBtn).CornerRadius = UDim.new(0, 6)
+local subMenuStopBtn = Instance.new("TextButton"); subMenuStopBtn.Size = UDim2.new(0.5, -10, 0, 24); subMenuStopBtn.Position = UDim2.new(0.5, 2, 0, 60); subMenuStopBtn.BackgroundColor3 = Color3.fromRGB(130, 48, 56); subMenuStopBtn.TextColor3 = Color3.new(1, 1, 1); subMenuStopBtn.Text = "Stop on This Sub"; subMenuStopBtn.Font = Enum.Font.GothamBold; subMenuStopBtn.TextSize = 10; subMenuStopBtn.ZIndex = 172; subMenuStopBtn.Parent = subMenuWindow; Instance.new("UICorner", subMenuStopBtn).CornerRadius = UDim.new(0, 6)
+local subMenuCustomBtn = Instance.new("TextButton"); subMenuCustomBtn.Size = UDim2.new(1, -16, 0, 24); subMenuCustomBtn.Position = UDim2.fromOffset(8, 88); subMenuCustomBtn.BackgroundColor3 = Color3.fromRGB(25, 130, 150); subMenuCustomBtn.TextColor3 = Color3.new(1, 1, 1); subMenuCustomBtn.Text = "Custom Music Play"; subMenuCustomBtn.Font = Enum.Font.GothamBold; subMenuCustomBtn.TextSize = 10; subMenuCustomBtn.ZIndex = 172; subMenuCustomBtn.Parent = subMenuWindow; Instance.new("UICorner", subMenuCustomBtn).CornerRadius = UDim.new(0, 6)
+local subMenuCustomList = Instance.new("ScrollingFrame"); subMenuCustomList.Size = UDim2.new(1, -16, 0, 60); subMenuCustomList.Position = UDim2.fromOffset(8, 114); subMenuCustomList.BackgroundColor3 = Color3.fromRGB(15, 17, 22); subMenuCustomList.ScrollBarThickness = 4; subMenuCustomList.AutomaticCanvasSize = Enum.AutomaticSize.Y; subMenuCustomList.CanvasSize = UDim2.fromOffset(0, 0); subMenuCustomList.Visible = false; subMenuCustomList.ZIndex = 175; subMenuCustomList.Parent = subMenuWindow; Instance.new("UICorner", subMenuCustomList).CornerRadius = UDim.new(0, 6); Instance.new("UIListLayout", subMenuCustomList).Padding = UDim.new(0, 3)
+
+local subMenuTargetSub = nil
+local subMenuSliderSetters = {}
+local function makeSubMenuSlider(key, labelText, y, minVal, maxVal, fmt, onChanged)
+	local container = Instance.new("Frame"); container.Size = UDim2.new(1, -16, 0, 32); container.Position = UDim2.fromOffset(8, y); container.BackgroundColor3 = Color3.fromRGB(26, 29, 36); container.ZIndex = 172; container.Parent = subMenuWindow; Instance.new("UICorner", container).CornerRadius = UDim.new(0, 6)
+	local lbl = Instance.new("TextLabel"); lbl.Size = UDim2.new(1, -10, 0, 14); lbl.Position = UDim2.fromOffset(6, 2); lbl.BackgroundTransparency = 1; lbl.TextColor3 = Color3.fromRGB(220, 225, 235); lbl.Font = Enum.Font.GothamBold; lbl.TextSize = 10; lbl.TextXAlignment = Enum.TextXAlignment.Left; lbl.ZIndex = 173; lbl.Parent = container
+	local track = Instance.new("TextButton"); track.Size = UDim2.new(1, -14, 0, 9); track.Position = UDim2.fromOffset(7, 19); track.BackgroundColor3 = Color3.fromRGB(50, 56, 68); track.Text = ""; track.AutoButtonColor = false; track.ZIndex = 174; track.Parent = container; Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+	local fill = Instance.new("Frame"); fill.Size = UDim2.new(0, 0, 1, 0); fill.BackgroundColor3 = Color3.fromRGB(90, 255, 150); fill.BorderSizePixel = 0; fill.ZIndex = 175; fill.Parent = track; Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
+	local function setFromValue(val)
+		local clamped = math.clamp(val, minVal, maxVal); fill.Size = UDim2.new((clamped - minVal) / math.max(maxVal - minVal, 1e-5), 0, 1, 0)
+		lbl.Text = string.format("%s: " .. fmt, labelText, clamped); onChanged(clamped)
+	end
+	local function updateFromScreenX(x) setFromValue(minVal + (maxVal - minVal) * math.clamp((x - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)) end
+	track.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			activeSlider = updateFromScreenX; main.Draggable = false; body.ScrollingEnabled = false; updateFromScreenX(input.Position.X)
+		end
+	end)
+	subMenuSliderSetters[key] = setFromValue
+end
+makeSubMenuSlider("volume", "Volume", 118, 0, 10, "%.2f", function(v) if subMenuTargetSub then subMenuTargetSub.volume = v end end)
+makeSubMenuSlider("bassGain", "Bass Gain", 154, 0, 24, "%.1f dB", function(v) if subMenuTargetSub then subMenuTargetSub.bassGain = v; if subMenuTargetSub.eq then subMenuTargetSub.eq.LowGain = v end end end)
+makeSubMenuSlider("distortion", "Distortion", 190, 0, 0.95, "%.2f", function(v) if subMenuTargetSub then subMenuTargetSub.distortion = v; if subMenuTargetSub.dist then subMenuTargetSub.dist.Level = v end end end)
+local subMenuConesBtn = Instance.new("TextButton"); subMenuConesBtn.Size = UDim2.new(1, -16, 0, 26); subMenuConesBtn.Position = UDim2.fromOffset(8, 228); subMenuConesBtn.BackgroundColor3 = Color3.fromRGB(45, 115, 100); subMenuConesBtn.TextColor3 = Color3.new(1, 1, 1); subMenuConesBtn.Text = "Select Cones"; subMenuConesBtn.Font = Enum.Font.GothamBold; subMenuConesBtn.TextSize = 11; subMenuConesBtn.ZIndex = 172; subMenuConesBtn.Parent = subMenuWindow; Instance.new("UICorner", subMenuConesBtn).CornerRadius = UDim.new(0, 6)
+local subMenuEffectsBtn = Instance.new("TextButton"); subMenuEffectsBtn.Size = UDim2.new(1, -16, 0, 26); subMenuEffectsBtn.Position = UDim2.fromOffset(8, 260); subMenuEffectsBtn.BackgroundColor3 = Color3.fromRGB(35, 130, 105); subMenuEffectsBtn.TextColor3 = Color3.new(1, 1, 1); subMenuEffectsBtn.Text = "Effects Work: ON"; subMenuEffectsBtn.Font = Enum.Font.GothamBold; subMenuEffectsBtn.TextSize = 11; subMenuEffectsBtn.ZIndex = 172; subMenuEffectsBtn.Parent = subMenuWindow; Instance.new("UICorner", subMenuEffectsBtn).CornerRadius = UDim.new(0, 6)
+
+local customWindow = Instance.new("Frame"); customWindow.Size = UDim2.fromOffset(250, 180); customWindow.Position = UDim2.fromOffset(352, 190); customWindow.BackgroundColor3 = Color3.fromRGB(20, 23, 29); customWindow.ZIndex = 160; customWindow.Visible = false; customWindow.Active = true; customWindow.Draggable = true; customWindow.Parent = gui; Instance.new("UICorner", customWindow).CornerRadius = UDim.new(0, 10)
+local trackList = Instance.new("ScrollingFrame"); trackList.Size = UDim2.new(1, -10, 1, -10); trackList.Position = UDim2.fromOffset(5, 5); trackList.BackgroundTransparency = 1; trackList.ScrollBarThickness = 5; trackList.AutomaticCanvasSize = Enum.AutomaticSize.Y; trackList.CanvasSize = UDim2.fromOffset(0, 0); trackList.ZIndex = 161; trackList.Parent = customWindow; Instance.new("UIListLayout", trackList).Padding = UDim.new(0, 6)
+
+local function getYawFromCamera()
+	local look = camera.CFrame.LookVector
+	return math.deg(math.atan2(-look.X, -look.Z))
+end
+
+local function buildVuModel(isGhost)
+	local model = Instance.new("Model"); model.Name = "ToolBass_VUMeter"
+	local housing = Instance.new("Part"); housing.Name = "VU_Housing"; housing.Size = Vector3.new(1.8, 0.72, 0.42); housing.Anchored = true; housing.CanCollide = not isGhost; housing.Material = isGhost and Enum.Material.ForceField or Enum.Material.SmoothPlastic; housing.Transparency = isGhost and 0.55 or 0; housing.Color = Color3.fromRGB(20, 23, 29); housing.Parent = model; model.PrimaryPart = housing
+	local face = Instance.new("Part"); face.Name = "VU_Face"; face.Size = Vector3.new(1.58, 0.46, 0.05); face.CFrame = housing.CFrame * CFrame.new(0, 0, 0.22); face.Anchored = true; face.CanCollide = false; face.Material = isGhost and Enum.Material.ForceField or Enum.Material.SmoothPlastic; face.Transparency = isGhost and 0.7 or 0; face.Color = Color3.fromRGB(12, 14, 18); face.Parent = model
+	local segments = {}; local totalW = 1.44; local stepW = totalW / VU_SEGMENTS; local segW = math.max(0.04, stepW * (1 - VU_GAP_RATIO)); local startX = -totalW * 0.5 + stepW * 0.5
+	for i = 1, VU_SEGMENTS do
+		local seg = Instance.new("Part"); seg.Name = "VU_Seg_" .. i; seg.Size = Vector3.new(segW, 0.30, 0.06); seg.CFrame = housing.CFrame * CFrame.new(startX + (i - 1) * stepW, 0, 0.26); seg.Anchored = true; seg.CanCollide = false; seg.Material = isGhost and Enum.Material.ForceField or Enum.Material.Neon; seg.Transparency = isGhost and 0.65 or 0.75; seg.Color = Color3.fromRGB(45, 52, 62); seg.Parent = model
+		table.insert(segments, { part = seg, index = i })
+	end
+	model.Parent = workspace; return model, housing, segments
+end
+
+local function clearSeatWeld() if state.seatWeld then state.seatWeld:Destroy(); state.seatWeld = nil end; state.seatedSeat = nil end
+local function sitOnSeat(seat)
+	local char = player.Character; local hum = char and char:FindFirstChildOfClass("Humanoid"); local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not hum or not hrp or not seat or not seat.Parent then return end
+	clearSeatWeld(); hum.Sit = true; pcall(function() hum:ChangeState(Enum.HumanoidStateType.Seated) end)
+	hrp.CFrame = seat.CFrame * CFrame.new(0, 1.4, 0)
+	local weld = Instance.new("WeldConstraint"); weld.Name = "ToolBass_SeatWeld"; weld.Part0 = seat; weld.Part1 = hrp; weld.Parent = seat
+	state.seatWeld = weld; state.seatedSeat = seat
+end
+
+local function applySeatModeToPart(entry, part, isSeat)
+	if not entry or not part or not part:IsA("BasePart") then return end
+	local existing = state.seats[part]
+	if isSeat then
+		if existing and existing.seat and existing.seat.Parent then
+			existing.seat.CFrame = part.CFrame * CFrame.new(0, part.Size.Y * 0.5 + 0.2, 0); existing.seat.Transparency = 1; existing.seat.LocalTransparencyModifier = 1; existing.seat.CanCollide = false; existing.seat.CanQuery = false; return
+		end
+		local seat = Instance.new("Seat"); seat.Name = "ToolBass_Seat_" .. part.Name
+		seat.Size = Vector3.new(math.max(2.4, part.Size.X * 0.8), 0.5, math.max(2.4, part.Size.Z * 0.8))
+		seat.Anchored = true; seat.Transparency = 1; seat.LocalTransparencyModifier = 1; seat.CanCollide = false; seat.CanQuery = false; seat.CanTouch = true
+		seat.CFrame = part.CFrame * CFrame.new(0, part.Size.Y * 0.5 + 0.2, 0); seat.Parent = entry.model or workspace
+		seat.Touched:Connect(function(hit)
+			if state.seatedSeat == seat then return end
+			local char = player.Character
+			if char and hit and hit:IsDescendantOf(char) then
+				local hum = char:FindFirstChildOfClass("Humanoid")
+				if hum and hum.MoveDirection.Magnitude > 0.05 then sitOnSeat(seat) end
+			end
+		end)
+		state.seats[part] = { seat = seat, part = part, entry = entry, title = part.Name }
+	elseif existing then
+		if state.seatedSeat == existing.seat then clearSeatWeld() end
+		if existing.seat and existing.seat.Parent then existing.seat:Destroy() end
+		state.seats[part] = nil
+	end
+end
+
+player.CharacterAdded:Connect(function(char)
+	clearSeatWeld()
+	local hum = char:WaitForChild("Humanoid", 5)
+	if hum then hum.Jumping:Connect(function(active) if active and state.seatedSeat then clearSeatWeld() end end) end
+end)
+UserInputService.JumpRequest:Connect(function() if state.seatedSeat then clearSeatWeld() end end)
+
+local function buildUserAsset(rawId, isGhost)
+	local cleanId = extractAssetId(rawId); if cleanId == "" or typeof(game.GetObjects) ~= "function" then return nil end
+	local ok, objs = pcall(function() return game:GetObjects("rbxassetid://" .. cleanId) end)
+	if not ok or type(objs) ~= "table" or #objs == 0 then return nil end
+	local container = Instance.new("Model"); container.Name = "ToolBass_Sub_" .. cleanId
+	for _, obj in ipairs(objs) do if obj:IsA("BasePart") or obj:IsA("Model") or obj:IsA("Folder") then obj.Parent = container end end
+	local firstPart = container:FindFirstChildWhichIsA("BasePart", true); if not firstPart then container:Destroy(); return nil end
+	container.PrimaryPart = firstPart
+	for _, d in ipairs(container:GetDescendants()) do
+		if d:IsA("BasePart") then d.Anchored = true; d.CanCollide = not isGhost; if isGhost then d.Material = Enum.Material.ForceField; d.Transparency = 0.55 end end
+	end
+	container.Parent = workspace; return container
+end
+
+local function safeRaycastCenterDot()
+	if not camera then return Vector3.new(0, 5, 0) end
+	local ray = camera:ViewportPointToRay(camera.ViewportSize.X * 0.5, camera.ViewportSize.Y * 0.5)
+	local params = RaycastParams.new(); params.FilterType = Enum.RaycastFilterType.Exclude
+	local excl = {}
+	if player.Character then table.insert(excl, player.Character) end
+	if state.ghostSub then table.insert(excl, state.ghostSub) end
+	if state.ghostVu then table.insert(excl, state.ghostVu) end
+	if state.editingSub and state.editingSub.model then table.insert(excl, state.editingSub.model) end
+	if state.editingVu and state.editingVu.model then table.insert(excl, state.editingVu.model) end
+	for _, s in ipairs(state.subs) do if s.model then table.insert(excl, s.model) end end
+	for _, v in ipairs(state.vuMeters) do if v.model then table.insert(excl, v.model) end end
+	params.FilterDescendantsInstances = excl
+	local hit = workspace:Raycast(ray.Origin, ray.Direction * 80, params)
+	local pos = hit and hit.Position or (ray.Origin + ray.Direction * 12)
+	if (pos - camera.CFrame.Position).Magnitude > 90 then pos = camera.CFrame.Position + ray.Direction * 16 end
+	return pos
+end
+
+local function resetConePositions(entry)
+	if entry and entry.baseConesCF then
+		for part, baseCF in pairs(entry.baseConesCF) do if part and part.Parent and baseCF then part.CFrame = baseCF end end
+	end
+end
+
+local function rebuildSpeakerMap(entry)
+	entry.baseConesCF = entry.baseConesCF or {}; resetConePositions(entry)
+	local anchor = getAnchorPart(entry.model); local modelCF = entry.cf or (anchor and anchor.CFrame) or CFrame.identity
+	entry.speakerMap = {}
+	for part, isCone in pairs(entry.cones) do
+		if isCone and part and part.Parent then
+			if not entry.baseConesCF[part] then entry.baseConesCF[part] = part.CFrame end
+			local mode = entry.coneSides[part] or "AUTO"
+			applySeatModeToPart(entry, part, mode == "SEAT")
+			local axisVec, label = sideToVector(mode, modelCF, part, entry.model)
+			entry.speakerMap[part] = { baseCF = entry.baseConesCF[part], mode = mode, axisWorld = axisVec, axisLabel = SIDE_LABELS[label] or label }
+		else
+			applySeatModeToPart(entry, part, false)
+		end
+	end
+end
+
+local function applyConePresetToEntry(entry, assetId)
+	if not entry or not entry.model then return end
+	local preset = state.conePresetsByAsset[tostring(assetId)]
+	if type(preset) ~= "table" then return end
+	applyConeMapToModel(entry.model, preset, entry); rebuildSpeakerMap(entry)
+end
+
+local function playOnSubEntry(entry, rawMusic)
+	if not entry or not entry.sound then return end
+	local url, displayId = resolveMusicTarget(rawMusic); if not url then return end
+	playSyncedOnSubs({ entry }, url, displayId)
+end
+
+local function refreshVuWindow()
+	vuListBtn.Text = string.format("VU Subs List (%d VUs)", #state.vuMeters)
+	for _, c in ipairs(vuSelectorBar:GetChildren()) do if c:IsA("TextButton") then c:Destroy() end end
+	for _, c in ipairs(vuSubsScroll:GetChildren()) do if c:IsA("TextButton") then c:Destroy() end end
+	for _, vu in ipairs(state.vuMeters) do
+		local tab = Instance.new("TextButton"); tab.Size = UDim2.fromOffset(72, 24); tab.BackgroundColor3 = (state.activeVu == vu) and Color3.fromRGB(45, 135, 220) or Color3.fromRGB(38, 42, 52); tab.TextColor3 = Color3.new(1, 1, 1); tab.Text = vu.name; tab.Font = Enum.Font.GothamBold; tab.TextSize = 10; tab.ZIndex = 167; tab.Parent = vuSelectorBar; Instance.new("UICorner", tab).CornerRadius = UDim.new(0, 5)
+		tab.MouseButton1Click:Connect(function() state.activeVu = vu; refreshVuWindow() end)
+	end
+	local vu = state.activeVu; if not vu then vuHeader.Text = "VU SUBS DETECTOR (NO VU)"; return end
+	vuHeader.Text = "VU DETECT: " .. vu.name
+	for _, s in ipairs(state.subs) do
+		local enabled = vu.detectSubs[s] ~= false
+		local b = Instance.new("TextButton"); b.Size = UDim2.new(1, -6, 0, 26); b.BackgroundColor3 = enabled and Color3.fromRGB(35, 135, 80) or Color3.fromRGB(58, 42, 46); b.TextColor3 = Color3.new(1, 1, 1); b.Text = (enabled and "[DETECT ON] " or "[DETECT OFF] ") .. s.name; b.Font = Enum.Font.GothamBold; b.TextSize = 10; b.ZIndex = 167; b.Parent = vuSubsScroll; Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+		b.MouseButton1Click:Connect(function() vu.detectSubs[s] = not enabled; refreshVuWindow() end)
+	end
+end
+
+local function createSubEntryFromSpec(spec)
+	local cleanId = extractAssetId(spec.assetId); if cleanId == "" then return nil end
+	local placed = buildUserAsset(cleanId, false); if not placed then return nil end
+	local rotArr = (type(spec.rot) == "table") and spec.rot or { 0, 0, 0 }
+	local pitchVal, yawVal, rollVal = tonumber(rotArr[1]) or 0, tonumber(rotArr[2]) or 0, tonumber(rotArr[3]) or 0
+	local cf = componentsToCF(spec.cf)
+	local scaleVal = math.clamp(tonumber(spec.scale) or 1.0, 0.2, 5.0)
+	local sizes, offsets = captureGeometry(placed)
+	applyScaleToModel(placed, sizes, offsets, scaleVal); moveModelToCFrame(placed, cf)
+	local anchor = getAnchorPart(placed); local actualCF = (anchor and anchor.CFrame) or cf; local origVisuals = captureOrigVisuals(placed)
+	local sound = Instance.new("Sound"); sound.Looped = true; sound.RollOffMode = Enum.RollOffMode.Linear; sound.RollOffMaxDistance = state.maxDistance; sound.Volume = tonumber(spec.volume) or state.volume; sound.Parent = anchor
+	local eq = Instance.new("EqualizerSoundEffect"); eq.LowGain = math.clamp(tonumber(spec.bassGain) or state.bassGain, 0, 24); eq.Parent = sound
+	local dist = Instance.new("DistortionSoundEffect"); dist.Level = tonumber(spec.distortion) or state.distortion; dist.Parent = sound
+	local entry = {
+		id = state.nextSubId, assetId = cleanId, name = "Sub #" .. state.nextSubId, model = placed, cf = actualCF,
+		pitch = pitchVal, yaw = yawVal, roll = rollVal, scale = scaleVal, origVisuals = origVisuals,
+		sound = sound, soundId = tostring(spec.soundId or ""), volume = tonumber(spec.volume) or state.volume,
+		bassGain = math.clamp(tonumber(spec.bassGain) or state.bassGain, 0, 24), distortion = tonumber(spec.distortion) or state.distortion,
+		effectsWork = spec.effectsWork ~= false, eq = eq, dist = dist, cones = {}, coneSides = {}, baseConesCF = {}, speakerMap = {}, selected = spec.selected ~= false,
+	}
+	state.nextSubId += 1
+	local conesToApply = (type(spec.cones) == "table" and #spec.cones > 0) and spec.cones or findFallbackConesFromOtherSubs(entry, cleanId)
+	if #conesToApply > 0 then applyConeMapToModel(placed, conesToApply, entry) else applyConePresetToEntry(entry, cleanId) end
+	rebuildSpeakerMap(entry); applyShowMeSub(entry, state.showMeSub)
+	table.insert(state.subs, entry); state.activePickerSub = entry
+	for _, vu in ipairs(state.vuMeters) do vu.detectSubs[entry] = true end
+	refreshVuWindow(); return entry
+end
+
+local function createVuEntryFromSpec(spec)
+	if type(spec) ~= "table" then return nil end
+	local rotArr = (type(spec.rot) == "table") and spec.rot or { 0, 0, 0 }
+	local pitchVal, yawVal, rollVal = tonumber(rotArr[1]) or 0, tonumber(rotArr[2]) or 0, tonumber(rotArr[3]) or 0
+	local cf = componentsToCF(spec.cf)
+	local scaleVal = math.clamp(tonumber(spec.scale) or 1.0, 0.2, 5.0)
+	local model, housing, segments = buildVuModel(false)
+	local sizes, offsets = captureGeometry(model); applyScaleToModel(model, sizes, offsets, scaleVal); moveModelToCFrame(model, cf)
+	local detectMap = {}; local savedIds = type(spec.detectSubIds) == "table" and spec.detectSubIds or nil
+	for _, s in ipairs(state.subs) do detectMap[s] = savedIds and (table.find(savedIds, s.id) ~= nil) or true end
+	local vuEntry = { id = state.nextVuId, name = tostring(spec.name or ("VU #" .. state.nextVuId)), model = model, housing = housing, segments = segments, cf = cf, pitch = pitchVal, yaw = yawVal, roll = rollVal, scale = scaleVal, detectSubs = detectMap, smooth = 0 }
+	state.nextVuId += 1; table.insert(state.vuMeters, vuEntry); state.activeVu = vuEntry; refreshVuWindow(); return vuEntry
+end
+
+local function refreshSubMenuWindow()
+	local entry = subMenuTargetSub; if not entry then subMenuWindow.Visible = false; return end
+	subMenuTitle.Text = entry.name; subMenuMusicBox.Text = entry.soundId or state.soundId or ""
+	if subMenuSliderSetters.volume then subMenuSliderSetters.volume(entry.volume or state.volume) end
+	if subMenuSliderSetters.bassGain then subMenuSliderSetters.bassGain(math.max(0, entry.bassGain or state.bassGain)) end
+	if subMenuSliderSetters.distortion then subMenuSliderSetters.distortion(entry.distortion or state.distortion) end
+	local effOn = entry.effectsWork ~= false
+	subMenuEffectsBtn.Text = "Effects Work: " .. (effOn and "ON" or "OFF"); subMenuEffectsBtn.BackgroundColor3 = effOn and Color3.fromRGB(35, 130, 105) or Color3.fromRGB(95, 45, 55)
+	for _, c in ipairs(subMenuCustomList:GetChildren()) do if c:IsA("TextButton") then c:Destroy() end end
+	for _, track in ipairs(state.customTracks) do
+		local tb = Instance.new("TextButton"); tb.Size = UDim2.new(1, -4, 0, 22); tb.BackgroundColor3 = Color3.fromRGB(36, 42, 52); tb.TextColor3 = Color3.new(1, 1, 1); tb.Text = track.name; tb.Font = Enum.Font.Gotham; tb.TextSize = 10; tb.ZIndex = 176; tb.Parent = subMenuCustomList; Instance.new("UICorner", tb).CornerRadius = UDim.new(0, 4)
+		tb.MouseButton1Click:Connect(function() subMenuMusicBox.Text = track.name; playOnSubEntry(entry, track.name) end)
+	end
+end
+
+local function refreshSavedAssetsWindow()
+	for _, c in ipairs(savedAssetsScroll:GetChildren()) do if c:IsA("Frame") then c:Destroy() end end
+	for i, id in ipairs(state.assetPresets) do
+		local idStr = tostring(id)
+		local row = Instance.new("Frame"); row.Size = UDim2.new(1, -4, 0, 26); row.BackgroundColor3 = Color3.fromRGB(34, 40, 52); row.ZIndex = 157; row.Parent = savedAssetsScroll; Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+		local b = Instance.new("TextButton"); b.Size = UDim2.new(1, -44, 1, 0); b.BackgroundTransparency = 1; b.TextColor3 = Color3.new(1, 1, 1); b.Text = "Asset " .. idStr; b.Font = Enum.Font.GothamBold; b.TextSize = 11; b.TextXAlignment = Enum.TextXAlignment.Left; b.ZIndex = 158; b.Parent = row
+		local del = Instance.new("TextButton"); del.Size = UDim2.fromOffset(38, 20); del.Position = UDim2.new(1, -40, 0.5, -10); del.BackgroundColor3 = Color3.fromRGB(140, 42, 50); del.TextColor3 = Color3.new(1, 1, 1); del.Text = "DEL"; del.Font = Enum.Font.GothamBold; del.TextSize = 9; del.ZIndex = 158; del.Parent = row; Instance.new("UICorner", del).CornerRadius = UDim.new(0, 4)
+		b.MouseButton1Click:Connect(function() state.assetId = idStr; assetBox.Text = idStr; if state.activePickerSub then applyConePresetToEntry(state.activePickerSub, idStr) end end)
+		del.MouseButton1Click:Connect(function() table.remove(state.assetPresets, i); saveConfigForever(); refreshSavedAssetsWindow() end)
+	end
+end
+
+local function refreshConePresetsPanel()
+	for _, c in ipairs(conePresetsScroll:GetChildren()) do if c:IsA("Frame") then c:Destroy() end end
+	local currentId = extractAssetId(state.assetId)
+	saveConePresetBtn.Text = currentId ~= "" and ("Save Cones -> Asset " .. currentId) or "Save Cones (Enter Asset ID)"
+	for id, map in pairs(state.conePresetsByAsset) do
+		if type(map) == "table" then
+			local row = Instance.new("Frame"); row.Size = UDim2.new(1, -4, 0, 24); row.BackgroundColor3 = Color3.fromRGB(34, 40, 52); row.ZIndex = 147; row.Parent = conePresetsScroll; Instance.new("UICorner", row).CornerRadius = UDim.new(0, 5)
+			local loadB = Instance.new("TextButton"); loadB.Size = UDim2.new(1, -46, 1, 0); loadB.BackgroundTransparency = 1; loadB.TextColor3 = Color3.new(1, 1, 1); loadB.Text = "Asset " .. tostring(id); loadB.Font = Enum.Font.GothamBold; loadB.TextSize = 10; loadB.TextXAlignment = Enum.TextXAlignment.Left; loadB.ZIndex = 148; loadB.Parent = row
+			local delB = Instance.new("TextButton"); delB.Size = UDim2.fromOffset(40, 20); delB.Position = UDim2.new(1, -42, 0.5, -10); delB.BackgroundColor3 = Color3.fromRGB(140, 42, 50); delB.TextColor3 = Color3.new(1, 1, 1); delB.Text = "DEL"; delB.Font = Enum.Font.GothamBold; delB.TextSize = 9; delB.ZIndex = 148; delB.Parent = row; Instance.new("UICorner", delB).CornerRadius = UDim.new(0, 4)
+			loadB.MouseButton1Click:Connect(function() state.assetId = tostring(id); assetBox.Text = tostring(id); if state.activePickerSub then applyConePresetToEntry(state.activePickerSub, id); refreshConesWindow() end end)
+			delB.MouseButton1Click:Connect(function() state.conePresetsByAsset[tostring(id)] = nil; saveConfigForever(); refreshConePresetsPanel() end)
+		end
+	end
+end
+
+local function refreshConesWindow()
+	for _, c in ipairs(conesScroll:GetChildren()) do if c:IsA("TextButton") then c:Destroy() end end
+	local entry = state.activePickerSub; if not entry or not entry.model then conesHeader.Text = "SELECT CONES (NO SUB)"; highlightPart(nil); return end
+	conesHeader.Text = "PART -> HI -> SIDES/SEAT: " .. entry.name
+	local keyByPart = buildPartKeyMap(entry.model)
+	for _, part in ipairs(entry.model:GetDescendants()) do
+		if part:IsA("BasePart") and not isSeatPart(part) then
+			local isCone = entry.cones[part] == true; local isHi = (not isCone) and (highlightedPart == part); local mode = entry.coneSides[part] or "AUTO"; local labelKey = keyByPart[part] or part.Name
+			local b = Instance.new("TextButton"); b.Size = UDim2.new(1, -6, 0, 26); b.Active = true; b.BackgroundColor3 = (isCone and mode == "SEAT") and Color3.fromRGB(45, 130, 210) or (isCone and Color3.fromRGB(35, 145, 85) or (isHi and Color3.fromRGB(165, 130, 25) or Color3.fromRGB(38, 42, 52))); b.TextColor3 = Color3.new(1, 1, 1); b.Text = isCone and ("[" .. (SIDE_LABELS[mode] or mode) .. "] " .. labelKey) or (isHi and ("[HI] " .. labelKey) or ("[PART] " .. labelKey)); b.Font = Enum.Font.GothamBold; b.TextSize = 10; b.ZIndex = 142; b.Parent = conesScroll; Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+			b.MouseButton1Click:Connect(function()
+				if not isCone and not isHi then highlightPart(part)
+				elseif isHi then highlightPart(nil); entry.cones[part] = true; entry.coneSides[part] = "AUTO"; rebuildSpeakerMap(entry)
+				else
+					local idx = table.find(SIDE_MODES, mode) or 1
+					if idx < #SIDE_MODES then entry.coneSides[part] = SIDE_MODES[idx + 1]; rebuildSpeakerMap(entry)
+					else entry.cones[part] = false; entry.coneSides[part] = nil; rebuildSpeakerMap(entry); if highlightedPart == part then highlightPart(nil) end end
+				end
+				refreshConesWindow()
+			end)
+		end
+	end
+end
+
+local function deleteSubEntry(target)
+	if not target then return end
+	if target.sound then target.sound:Stop() end
+	if target.model then
+		for _, d in ipairs(target.model:GetDescendants()) do
+			if d:IsA("BasePart") and state.seats[d] then if state.seatedSeat == state.seats[d].seat then clearSeatWeld() end; state.seats[d] = nil end
+		end
+		target.model:Destroy()
+	end
+	if state.editingSub == target then state.editingSub = nil; if state.ghostSub then state.ghostSub:Destroy(); state.ghostSub = nil end; state.isPlacing = false; studioBar.Visible = false end
+	if subMenuTargetSub == target then subMenuTargetSub = nil; subMenuWindow.Visible = false end
+	local rem = {}; for _, s in ipairs(state.subs) do if s ~= target then table.insert(rem, s) end end
+	state.subs = rem; if state.activePickerSub == target then state.activePickerSub = state.subs[#state.subs] end
+	for _, vu in ipairs(state.vuMeters) do vu.detectSubs[target] = nil end
+	state.lastDeleteTapSub, state.lastDeleteTapTime = nil, 0; highlightPart(nil); refreshVuWindow()
+end
+
+local function updateDeleteButtonVisual()
+	if state.deleteArmed then deleteBtn.Text = "DEL MODE: 2x TAP SUB"; deleteBtn.BackgroundColor3 = Color3.fromRGB(220, 55, 55)
+	else deleteBtn.Text = "Delete Selected Subs"; deleteBtn.BackgroundColor3 = Color3.fromRGB(145, 38, 45) end
+end
+
+local function refreshSubsWindow()
+	for _, c in ipairs(subsScroll:GetChildren()) do if c:IsA("Frame") or c:IsA("TextButton") then c:Destroy() end end
+	local cnt = 0
+	for _, s in ipairs(state.subs) do
+		if s.selected then cnt += 1 end
+		local row = Instance.new("Frame"); row.Size = UDim2.new(1, -6, 0, 28); row.BackgroundTransparency = 1; row.ZIndex = 152; row.Parent = subsScroll
+		local b = Instance.new("TextButton"); b.Size = UDim2.new(1, -36, 1, 0); b.BackgroundColor3 = state.deleteArmed and Color3.fromRGB(95, 32, 38) or (s.selected and Color3.fromRGB(35, 125, 75) or Color3.fromRGB(38, 42, 52)); b.TextColor3 = Color3.new(1, 1, 1); b.Text = (state.deleteArmed and "[2x DEL] " or (s.selected and "[ON] " or "[OFF] ")) .. s.name; b.Font = Enum.Font.GothamBold; b.TextSize = 11; b.ZIndex = 153; b.Parent = row; Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+		local dots = Instance.new("TextButton"); dots.Size = UDim2.fromOffset(30, 28); dots.Position = UDim2.new(1, -30, 0, 0); dots.BackgroundColor3 = Color3.fromRGB(58, 68, 88); dots.TextColor3 = Color3.fromRGB(90, 255, 150); dots.Text = "..."; dots.Font = Enum.Font.GothamBold; dots.TextSize = 13; dots.ZIndex = 154; dots.Parent = row; Instance.new("UICorner", dots).CornerRadius = UDim.new(0, 6)
+		b.MouseButton1Click:Connect(function()
+			if state.deleteArmed then
+				local now = os.clock()
+				if state.lastDeleteTapSub == s and (now - state.lastDeleteTapTime) <= 1.2 then deleteSubEntry(s); state.deleteArmed = false; updateDeleteButtonVisual(); refreshSubsWindow(); refreshConesWindow()
+				else state.lastDeleteTapSub = s; state.lastDeleteTapTime = now end
+				return
+			end
+			s.selected = not s.selected; state.activePickerSub = s; refreshSubsWindow(); refreshConesWindow()
+		end)
+		dots.MouseButton1Click:Connect(function() subMenuTargetSub = s; state.activePickerSub = s; subMenuCustomList.Visible = false; refreshSubMenuWindow(); subMenuWindow.Visible = true end)
+	end
+	subsBtn.Text = string.format("Select Subs (%d active)", cnt)
+end
+
+local function refreshCustomWindow()
+	for _, c in ipairs(trackList:GetChildren()) do if c:IsA("TextButton") then c:Destroy() end end
+	for _, track in ipairs(state.customTracks) do
+		local b = Instance.new("TextButton"); b.Size = UDim2.new(1, -6, 0, 28); b.BackgroundColor3 = Color3.fromRGB(36, 42, 52); b.TextColor3 = Color3.new(1, 1, 1); b.Text = track.name; b.Font = Enum.Font.Gotham; b.TextSize = 11; b.ZIndex = 162; b.Parent = trackList; Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+		b.MouseButton1Click:Connect(function()
+			if typeof(getcustomasset) == "function" then
+				local ok, url = pcall(getcustomasset, track.path)
+				if ok and url then soundBox.Text = track.name; state.soundId = track.name; local targets = {}; for _, s in ipairs(state.subs) do if s.selected and s.sound then table.insert(targets, s) end end; playSyncedOnSubs(targets, url, track.name) end
+			end
+		end)
+	end
+end
+
+subMenuCloseBtn.MouseButton1Click:Connect(function() subMenuWindow.Visible = false end)
+subMenuPlayBtn.MouseButton1Click:Connect(function() if subMenuTargetSub then playOnSubEntry(subMenuTargetSub, subMenuMusicBox.Text) end end)
+subMenuStopBtn.MouseButton1Click:Connect(function() if subMenuTargetSub then if subMenuTargetSub.sound then subMenuTargetSub.sound:Stop() end; resetConePositions(subMenuTargetSub) end end)
+subMenuCustomBtn.MouseButton1Click:Connect(function() scanCustomMusic(); subMenuCustomList.Visible = not subMenuCustomList.Visible; refreshSubMenuWindow() end)
+subMenuConesBtn.MouseButton1Click:Connect(function() if subMenuTargetSub then state.activePickerSub = subMenuTargetSub; conesWindow.Visible = true; refreshConesWindow(); refreshConePresetsPanel() end)
+subMenuEffectsBtn.MouseButton1Click:Connect(function() if subMenuTargetSub then subMenuTargetSub.effectsWork = (subMenuTargetSub.effectsWork == false); refreshSubMenuWindow() end end)
+
+soundBox:GetPropertyChangedSignal("Text"):Connect(function() state.soundId = soundBox.Text end)
+assetBox:GetPropertyChangedSignal("Text"):Connect(function() state.assetId = assetBox.Text end)
+
+local function clearGhostPreview()
+	if state.ghostSub then state.ghostSub:Destroy(); state.ghostSub = nil end
+	if state.ghostVu then state.ghostVu:Destroy(); state.ghostVu = nil end
+	if state.editingSub and state.editingSub.model then state.editingSub.model.Parent = workspace end
+	if state.editingVu and state.editingVu.model then state.editingVu.model.Parent = workspace end
+	state.ghostBaseSizes, state.ghostBaseOffsets, state.ghostVuBaseSizes, state.ghostVuBaseOffsets = nil, nil, nil, nil
+	state.isPlacing, state.isPlacingVu, state.editingSub, state.editingVu = false, false, nil, nil
+	studioBar.Visible = false
+end
+
+ghostBtn.MouseButton1Click:Connect(function()
+	endGizmoCameraLock(); clearGhostPreview(); state.assetId = assetBox.Text
+	local model = buildUserAsset(state.assetId, true)
+	if model then
+		local pos = safeRaycastCenterDot()
+		state.ghostOriginPos, state.ghostPos = pos, pos; state.ghostPitch, state.ghostYaw, state.ghostRoll = 0, getYawFromCamera(), 0
+		state.ghostSub = model; state.ghostBaseSizes, state.ghostBaseOffsets = captureGeometry(model); applyScaleToModel(model, state.ghostBaseSizes, state.ghostBaseOffsets, state.scale)
+		state.isPlacing, state.followDot = true, true; followDotBtn.Text = "Dot Follow: ON"; studioBar.Visible = true; updateStudioToolButtons()
+		moveModelToCFrame(model, makeStudioCFrame(pos, 0, state.ghostYaw, 0))
+	end
+end)
+
+spawnVuBtn.MouseButton1Click:Connect(function()
+	endGizmoCameraLock(); clearGhostPreview()
+	local model = buildVuModel(true); local pos = safeRaycastCenterDot()
+	state.ghostVuOriginPos, state.ghostVuPos = pos, pos; state.ghostVuPitch, state.ghostVuYaw, state.ghostVuRoll = 0, getYawFromCamera(), 0
+	state.ghostVu = model; state.ghostVuBaseSizes, state.ghostVuBaseOffsets = captureGeometry(model); state.vuScale = 1.0; applyScaleToModel(model, state.ghostVuBaseSizes, state.ghostVuBaseOffsets, state.vuScale)
+	state.isPlacingVu, state.followDot = true, true; followDotBtn.Text = "Dot Follow: ON"; studioBar.Visible = true; updateStudioToolButtons()
+	moveModelToCFrame(model, makeStudioCFrame(pos, 0, state.ghostVuYaw, 0))
+end)
+
+editVuBtn.MouseButton1Click:Connect(function()
+	local target = state.activeVu or state.vuMeters[#state.vuMeters]; if not target or not target.model then return end
+	endGizmoCameraLock(); clearGhostPreview(); state.editingVu, state.activeVu = target, target
+	local anchor = getAnchorPart(target.model); local cf = target.cf or (anchor and anchor.CFrame) or CFrame.identity; local _, yRot, _ = cf:ToEulerAnglesYXZ()
+	state.ghostVuPos, state.ghostVuOriginPos = cf.Position, cf.Position; state.ghostVuPitch, state.ghostVuYaw, state.ghostVuRoll = target.pitch or 0, (target.yaw ~= nil) and target.yaw or math.deg(yRot), target.roll or 0
+	state.vuScale = target.scale or 1.0; state.scale = state.vuScale; if sliderSetters.scale then sliderSetters.scale(state.scale) end; syncTextStockFromState()
+	local previewModel = target.model:Clone(); previewModel.Name = "ToolBass_EditVuGhost"
+	for _, d in ipairs(previewModel:GetDescendants()) do if d:IsA("BasePart") then d.Anchored = true; d.CanCollide = false; d.Material = Enum.Material.ForceField; d.Transparency = 0.55 end end
+	previewModel.Parent = workspace; moveModelToCFrame(previewModel, cf); target.model.Parent = nil
+	state.ghostVu = previewModel; state.ghostVuBaseSizes, state.ghostVuBaseOffsets = captureGeometry(previewModel)
+	state.isPlacingVu, state.followDot, state.lookYawEnabled = true, false, false; followDotBtn.Text = "Dot Follow: OFF"; lookYawBtn.Text = "Look Yaw: OFF"; studioBar.Visible = true; updateStudioToolButtons()
+end)
+
+pasteVuBtn.MouseButton1Click:Connect(function()
+	if not state.isPlacingVu or not state.ghostVu or not state.ghostVuPos then return end
+	endGizmoCameraLock(); local cf = makeStudioCFrame(state.ghostVuPos, state.ghostVuPitch, state.ghostVuYaw, state.ghostVuRoll)
+	if state.editingVu then
+		local vuEntry = state.editingVu; local scaleDelta = state.vuScale / math.max(vuEntry.scale or 1.0, 0.05)
+		state.ghostVu:Destroy(); state.ghostVu = nil; state.isPlacingVu = false; state.editingVu = nil; studioBar.Visible = false
+		vuEntry.model.Parent = workspace; moveModelToCFrame(vuEntry.model, cf)
+		if math.abs(scaleDelta - 1) > 1e-3 then local sizes, offsets = captureGeometry(vuEntry.model); applyScaleToModel(vuEntry.model, sizes, offsets, scaleDelta) end
+		vuEntry.cf, vuEntry.pitch, vuEntry.yaw, vuEntry.roll, vuEntry.scale = cf, state.ghostVuPitch, state.ghostVuYaw, state.ghostVuRoll, state.vuScale; refreshVuWindow(); return
+	end
+	state.ghostVu:Destroy(); state.ghostVu = nil; state.isPlacingVu = false; studioBar.Visible = false
+	local model, housing, segments = buildVuModel(false); local sizes, offsets = captureGeometry(model); applyScaleToModel(model, sizes, offsets, state.vuScale); moveModelToCFrame(model, cf)
+	local detectMap = {}; for _, s in ipairs(state.subs) do detectMap[s] = true end
+	local vuEntry = { id = state.nextVuId, name = "VU #" .. state.nextVuId, model = model, housing = housing, segments = segments, cf = cf, pitch = state.ghostVuPitch, yaw = state.ghostVuYaw, roll = state.ghostVuRoll, scale = state.vuScale, detectSubs = detectMap, smooth = 0 }
+	state.nextVuId += 1; table.insert(state.vuMeters, vuEntry); state.activeVu = vuEntry; refreshVuWindow()
+end)
+
+vuListBtn.MouseButton1Click:Connect(function() refreshVuWindow(); vuWindow.Visible = not vuWindow.Visible end)
+vuCloseBtn.MouseButton1Click:Connect(function() vuWindow.Visible = false end)
+
+editSubBtn.MouseButton1Click:Connect(function()
+	local target = state.activePickerSub; if not target then for _, s in ipairs(state.subs) do if s.selected then target = s; break end end end
+	if not target or not target.model then return end
+	endGizmoCameraLock(); if state.ghostSub then state.ghostSub:Destroy(); state.ghostSub = nil end
+	state.editingSub, state.activePickerSub = target, target; resetConePositions(target)
+	local anchor = getAnchorPart(target.model); local cf = target.cf or (anchor and anchor.CFrame) or CFrame.identity; local _, yRot, _ = cf:ToEulerAnglesYXZ()
+	state.ghostPos, state.ghostOriginPos = cf.Position, cf.Position; state.ghostPitch, state.ghostYaw, state.ghostRoll = target.pitch or 0, (target.yaw ~= nil) and target.yaw or math.deg(yRot), target.roll or 0
+	state.scale = target.scale or 1.0; if sliderSetters.scale then sliderSetters.scale(state.scale) end; syncTextStockFromState()
+	local previewModel = target.model:Clone(); previewModel.Name = "ToolBass_EditGhost"
+	for _, d in ipairs(previewModel:GetDescendants()) do if d:IsA("BasePart") then d.Anchored = true; d.CanCollide = false; d.Material = Enum.Material.ForceField; d.Transparency = 0.55 end end
+	previewModel.Parent = workspace; moveModelToCFrame(previewModel, cf); target.model.Parent = nil
+	state.ghostSub = previewModel; state.ghostBaseSizes, state.ghostBaseOffsets = captureGeometry(previewModel)
+	state.isPlacing, state.followDot, state.lookYawEnabled = true, false, false; followDotBtn.Text = "Dot Follow: OFF"; lookYawBtn.Text = "Look Yaw: OFF"; studioBar.Visible = true; updateStudioToolButtons()
+end)
+
+copySideBtn.MouseButton1Click:Connect(function() state.copySideIndex = (state.copySideIndex % #COPY_SIDES) + 1; copySideBtn.Text = COPY_SIDES[state.copySideIndex] end)
+copySubBtn.MouseButton1Click:Connect(function()
+	local source = state.activePickerSub; if not source then for _, s in ipairs(state.subs) do if s.selected then source = s; break end end end
+	if not source or not source.model then return end
+	resetConePositions(source)
+	local clonedModel = source.model:Clone(); clonedModel.Name = "ToolBass_Sub_Copy_" .. tostring(state.nextSubId)
+	for _, d in ipairs(clonedModel:GetDescendants()) do if d:IsA("BasePart") then d.Anchored = true; d.CanCollide = not isSeatPart(d) end end
+	clonedModel.Parent = workspace
+	local srcCF = source.cf or (getAnchorPart(source.model) and getAnchorPart(source.model).CFrame) or CFrame.identity
+	local copySide = COPY_SIDES[state.copySideIndex] or "RIGHT"
+	local okBox, _, boxSize = pcall(function() return source.model:GetBoundingBox() end); local ext = (okBox and boxSize) and boxSize or Vector3.new(4, 4, 4)
+	local offsetVec = copySide == "UP" and Vector3.new(0, ext.Y + 0.5, 0) or (copySide == "LEFT" and -srcCF.RightVector * (ext.X + 0.8) or srcCF.RightVector * (ext.X + 0.8))
+	local copyCF = CFrame.new(srcCF.Position + offsetVec) * srcCF.Rotation; moveModelToCFrame(clonedModel, copyCF)
+	local origVisuals = captureOrigVisuals(clonedModel); local anchor = getAnchorPart(clonedModel)
+	local sound = Instance.new("Sound"); sound.Looped = true; sound.RollOffMode = Enum.RollOffMode.Linear; sound.RollOffMaxDistance = state.maxDistance; sound.Volume = source.volume or state.volume
+	if source.sound and source.sound.SoundId ~= "" then sound.SoundId = source.sound.SoundId end; sound.Parent = anchor
+	local eq = Instance.new("EqualizerSoundEffect"); eq.LowGain = math.clamp(source.bassGain or state.bassGain, 0, 24); eq.Parent = sound
+	local dist = Instance.new("DistortionSoundEffect"); dist.Level = source.distortion or state.distortion; dist.Parent = sound
+	local srcMap = collectMarkedConesForSub(source)
+	local entry = { id = state.nextSubId, assetId = source.assetId or extractAssetId(state.assetId), name = "Sub #" .. state.nextSubId, model = clonedModel, cf = copyCF, pitch = source.pitch or 0, yaw = source.yaw or 0, roll = source.roll or 0, scale = source.scale or 1.0, origVisuals = origVisuals, sound = sound, soundId = source.soundId or "", volume = source.volume or state.volume, bassGain = math.clamp(source.bassGain or state.bassGain, 0, 24), distortion = source.distortion or state.distortion, effectsWork = source.effectsWork ~= false, eq = eq, dist = dist, cones = {}, coneSides = {}, baseConesCF = {}, speakerMap = {}, selected = true }
+	state.nextSubId += 1; applyConeMapToModel(clonedModel, srcMap, entry); rebuildSpeakerMap(source); rebuildSpeakerMap(entry); applyShowMeSub(entry, state.showMeSub)
+	if source.sound and source.sound.IsPlaying then sound.TimePosition = source.sound.TimePosition; sound:Play() end
+	table.insert(state.subs, entry); state.activePickerSub = entry; for _, vu in ipairs(state.vuMeters) do vu.detectSubs[entry] = true end
+	refreshSubsWindow(); refreshConesWindow(); refreshVuWindow()
+end)
+
+pasteBtn.MouseButton1Click:Connect(function()
+	if not state.ghostSub or not state.ghostPos then return end
+	endGizmoCameraLock(); local cf = makeStudioCFrame(state.ghostPos, state.ghostPitch, state.ghostYaw, state.ghostRoll)
+	if state.editingSub then
+		local entry = state.editingSub; local scaleDelta = state.scale / math.max(entry.scale or 1.0, 0.05)
+		state.ghostSub:Destroy(); state.ghostSub = nil; state.isPlacing = false; state.editingSub = nil; studioBar.Visible = false
+		entry.model.Parent = workspace; moveModelToCFrame(entry.model, cf)
+		if math.abs(scaleDelta - 1) > 1e-3 then local sizes, offsets = captureGeometry(entry.model); applyScaleToModel(entry.model, sizes, offsets, scaleDelta) end
+		entry.cf, entry.pitch, entry.yaw, entry.roll, entry.scale = cf, state.ghostPitch, state.ghostYaw, state.ghostRoll, state.scale
+		entry.origVisuals = captureOrigVisuals(entry.model); entry.baseConesCF = {}
+		for _, d in ipairs(entry.model:GetDescendants()) do if d:IsA("BasePart") and entry.cones[d] then entry.baseConesCF[d] = d.CFrame end end
+		rebuildSpeakerMap(entry); applyShowMeSub(entry, state.showMeSub); refreshSubsWindow(); refreshConesWindow(); return
+	end
+	state.ghostSub:Destroy(); state.ghostSub = nil; state.isPlacing = false; studioBar.Visible = false
+	local cleanId = extractAssetId(state.assetId); local placed = buildUserAsset(cleanId, false); if not placed then return end
+	local sizes, offsets = captureGeometry(placed); moveModelToCFrame(placed, cf); applyScaleToModel(placed, sizes, offsets, state.scale)
+	local origVisuals = captureOrigVisuals(placed); local anchor = getAnchorPart(placed)
+	local sound = Instance.new("Sound"); sound.Looped = true; sound.RollOffMode = Enum.RollOffMode.Linear; sound.RollOffMaxDistance = state.maxDistance; sound.Volume = state.volume; sound.Parent = anchor
+	local eq = Instance.new("EqualizerSoundEffect"); eq.LowGain = math.clamp(state.bassGain, 0, 24); eq.Parent = sound
+	local dist = Instance.new("DistortionSoundEffect"); dist.Level = state.distortion; dist.Parent = sound
+	local entry = { id = state.nextSubId, assetId = cleanId, name = "Sub #" .. state.nextSubId, model = placed, cf = cf, pitch = state.ghostPitch, yaw = state.ghostYaw, roll = state.ghostRoll, scale = state.scale, origVisuals = origVisuals, sound = sound, soundId = state.soundId or "", volume = state.volume, bassGain = math.clamp(state.bassGain, 0, 24), distortion = state.distortion, effectsWork = true, eq = eq, dist = dist, cones = {}, coneSides = {}, baseConesCF = {}, speakerMap = {}, selected = true }
+	state.nextSubId += 1
+	local fallbackCones = findFallbackConesFromOtherSubs(entry, cleanId)
+	if #fallbackCones > 0 then applyConeMapToModel(placed, fallbackCones, entry); rebuildSpeakerMap(entry) else applyConePresetToEntry(entry, cleanId) end
+	applyShowMeSub(entry, state.showMeSub); table.insert(state.subs, entry); state.activePickerSub = entry; for _, vu in ipairs(state.vuMeters) do vu.detectSubs[entry] = true end
+	refreshSubsWindow(); refreshConesWindow(); refreshVuWindow()
+end)
+
+showMeSubBtn.MouseButton1Click:Connect(function() state.showMeSub = not state.showMeSub; showMeSubBtn.Text = "Show Me Sub: " .. (state.showMeSub and "ON" or "OFF"); for _, s in ipairs(state.subs) do applyShowMeSub(s, state.showMeSub) end end)
+deleteBtn.MouseButton1Click:Connect(function() state.deleteArmed = not state.deleteArmed; state.lastDeleteTapSub, state.lastDeleteTapTime = nil, 0; updateDeleteButtonVisual(); if state.deleteArmed then subsWindow.Visible = true; refreshSubsWindow() end end)
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if not state.deleteArmed or gameProcessed then return end
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		if not camera then return end
+		local ray = camera:ViewportPointToRay(input.Position.X, input.Position.Y); local hit = workspace:Raycast(ray.Origin, ray.Direction * 250)
+		if not hit or not hit.Instance then return end
+		for _, s in ipairs(state.subs) do
+			if s.model and hit.Instance:IsDescendantOf(s.model) then
+				local now = os.clock()
+				if state.lastDeleteTapSub == s and (now - state.lastDeleteTapTime) <= 1.2 then deleteSubEntry(s); state.deleteArmed = false; updateDeleteButtonVisual(); refreshSubsWindow(); refreshConesWindow()
+				else state.lastDeleteTapSub = s; state.lastDeleteTapTime = now end
+				break
+			end
+		end
+	end
+end)
+
+playSoundBtn.MouseButton1Click:Connect(function() local url, displayId = resolveMusicTarget(soundBox.Text or ""); if not url then return end; local targets = {}; for _, s in ipairs(state.subs) do if s.selected and s.sound then table.insert(targets, s) end end; playSyncedOnSubs(targets, url, displayId) end)
+stopMusicBtn.MouseButton1Click:Connect(function() for _, s in ipairs(state.subs) do if s.sound then s.sound:Stop() end; resetConePositions(s) end; bassBlur.Enabled = false; bassBlur.Size = 0; if camera then camera.FieldOfView = state.baseFov end end)
+resetSlidersBtn.MouseButton1Click:Connect(function() for k, v in pairs(DEFAULTS) do state[k] = v; if sliderSetters[k] then sliderSetters[k](v) end end; syncTextStockFromState(); applyGlobalAudioToSubs("volume", DEFAULTS.volume); applyGlobalAudioToSubs("bassGain", DEFAULTS.bassGain); applyGlobalAudioToSubs("distortion", DEFAULTS.distortion) end)
+conesMoreBtn.MouseButton1Click:Connect(function() conesPresetsPanel.Visible = not conesPresetsPanel.Visible; conesScroll.Position = conesPresetsPanel.Visible and UDim2.fromOffset(5, 150) or UDim2.fromOffset(5, 28); conesScroll.Size = conesPresetsPanel.Visible and UDim2.new(1, -10, 1, -156) or UDim2.new(1, -10, 1, -34); refreshConePresetsPanel() end)
+saveConePresetBtn.MouseButton1Click:Connect(function() local entry = state.activePickerSub; local cleanId = extractAssetId(state.assetId); if not entry or cleanId == "" then return end; state.conePresetsByAsset[cleanId] = collectMarkedConesForSub(entry); saveConfigForever(); refreshConePresetsPanel() end)
+conesBtn.MouseButton1Click:Connect(function() conesWindow.Visible = not conesWindow.Visible; refreshConesWindow(); refreshConePresetsPanel() end)
+subsBtn.MouseButton1Click:Connect(function() subsWindow.Visible = not subsWindow.Visible; refreshSubsWindow() end)
+speakerKickBtn.MouseButton1Click:Connect(function() state.speakerKickEnabled = not state.speakerKickEnabled; speakerKickBtn.Text = "Cone Kick: " .. (state.speakerKickEnabled and "ON" or "OFF") end)
+dotAutoBtn.MouseButton1Click:Connect(function() state.dotAutoHide = not state.dotAutoHide; dotAutoBtn.Text = "Dot Auto-Hide: " .. (state.dotAutoHide and "ON" or "OFF") end)
+shakeBtn.MouseButton1Click:Connect(function() state.shakeEnabled = not state.shakeEnabled; shakeBtn.Text = "Beat Shake: " .. (state.shakeEnabled and "ON" or "OFF") end)
+fovScaleBtn.MouseButton1Click:Connect(function() state.fovScaleEnabled = not state.fovScaleEnabled; fovScaleBtn.Text = "FOV Scale: " .. (state.fovScaleEnabled and "ON" or "OFF"); if not state.fovScaleEnabled and camera then camera.FieldOfView = state.baseFov end end)
+bassBlurBtn.MouseButton1Click:Connect(function() state.bassBlurEnabled = not state.bassBlurEnabled; bassBlurBtn.Text = "Bass Blur: " .. (state.bassBlurEnabled and "ON" or "OFF"); bassBlur.Enabled = state.bassBlurEnabled; if not state.bassBlurEnabled then bassBlur.Size = 0 end end)
+subBoosterBtn.MouseButton1Click:Connect(function() state.subBoosterEnabled = not state.subBoosterEnabled; subBoosterBtn.Text = "Sub Booster: " .. (state.subBoosterEnabled and "ON" or "OFF"); subBoosterBtn.BackgroundColor3 = state.subBoosterEnabled and Color3.fromRGB(35, 145, 85) or Color3.fromRGB(95, 45, 55) end)
+saveBtn.MouseButton1Click:Connect(function() state.assetId = assetBox.Text; state.soundId = soundBox.Text; state.detectKeyword = keywordBox.Text; if saveConfigForever() then refreshSavedAssetsWindow() end end)
+saveListBtn.MouseButton1Click:Connect(function() refreshSavedAssetsWindow(); savedAssetsWindow.Visible = not savedAssetsWindow.Visible end)
+customPlayBtn.MouseButton1Click:Connect(function() refreshCustomWindow(); customWindow.Visible = not customWindow.Visible end)
+
+moveToolBtn.MouseButton1Click:Connect(function() state.studioTool = "Move"; updateStudioToolButtons() end)
+rotToolBtn.MouseButton1Click:Connect(function() state.studioTool = "Rotate"; updateStudioToolButtons() end)
+scaleToolBtn.MouseButton1Click:Connect(function() state.studioTool = "Scale"; updateStudioToolButtons() end)
+local function addPitch(d) if state.isPlacingVu then state.ghostVuPitch = (state.ghostVuPitch + d) % 360 else state.ghostPitch = (state.ghostPitch + d) % 360 end end
+local function addYaw(d) state.lookYawEnabled = false; lookYawBtn.Text = "Look Yaw: OFF"; if state.isPlacingVu then state.ghostVuYaw = (state.ghostVuYaw + d) % 360 else state.ghostYaw = (state.ghostYaw + d) % 360 end end
+local function addRoll(d) if state.isPlacingVu then state.ghostVuRoll = (state.ghostVuRoll + d) % 360 else state.ghostRoll = (state.ghostRoll + d) % 360 end end
+pitchPlusBtn.MouseButton1Click:Connect(function() addPitch(getRotateStep()) end); pitchMinusBtn.MouseButton1Click:Connect(function() addPitch(-getRotateStep()) end)
+yawPlusBtn.MouseButton1Click:Connect(function() addYaw(getRotateStep()) end); yawMinusBtn.MouseButton1Click:Connect(function() addYaw(-getRotateStep()) end)
+rollPlusBtn.MouseButton1Click:Connect(function() addRoll(getRotateStep()) end); rollMinusBtn.MouseButton1Click:Connect(function() addRoll(-getRotateStep()) end)
+rotStepBox.FocusLost:Connect(function() rotStepBox.Text = tostring(getRotateStep()) end)
+followDotBtn.MouseButton1Click:Connect(function() state.followDot = not state.followDot; followDotBtn.Text = "Dot Follow: " .. (state.followDot and "ON" or "OFF") end)
+lookYawBtn.MouseButton1Click:Connect(function() state.lookYawEnabled = not state.lookYawEnabled; lookYawBtn.Text = "Look Yaw: " .. (state.lookYawEnabled and "ON" or "OFF") end)
+dragWorldBtn.MouseButton1Click:Connect(function() state.touchDragWorld = not state.touchDragWorld; dragWorldBtn.Text = "Drag: " .. (state.touchDragWorld and "ON" or "OFF") end)
+resetGhostBtn.MouseButton1Click:Connect(function()
+	if state.studioTool == "Move" then if state.isPlacingVu and state.ghostVuOriginPos then state.ghostVuPos = state.ghostVuOriginPos elseif state.ghostOriginPos then state.ghostPos = state.ghostOriginPos end
+	elseif state.studioTool == "Rotate" then state.lookYawEnabled = false; lookYawBtn.Text = "Look Yaw: OFF"; if state.isPlacingVu then state.ghostVuPitch, state.ghostVuYaw, state.ghostVuRoll = 0, 0, 0 else state.ghostPitch, state.ghostYaw, state.ghostRoll = 0, 0, 0 end
+	elseif state.studioTool == "Scale" then state.scale = DEFAULTS.scale; if sliderSetters.scale then sliderSetters.scale(state.scale) end; syncTextStockFromState()
+		if state.isPlacingVu and state.ghostVu and state.ghostVuBaseSizes then state.vuScale = DEFAULTS.scale; applyScaleToModel(state.ghostVu, state.ghostVuBaseSizes, state.ghostVuBaseOffsets, state.vuScale)
+		elseif state.ghostSub and state.ghostBaseSizes and state.ghostBaseOffsets then applyScaleToModel(state.ghostSub, state.ghostBaseSizes, state.ghostBaseOffsets, state.scale) end end
+end)
+
+local dragStartPos = nil
+moveHandles.MouseButton1Down:Connect(function() beginGizmoCameraLock(); dragStartPos = state.isPlacingVu and (state.ghostVuPos or state.ghostVuOriginPos) or (state.ghostPos or state.ghostOriginPos); state.followDot = false; followDotBtn.Text = "Dot Follow: OFF" end)
+moveHandles.MouseDrag:Connect(function(face, distance)
+	if not dragStartPos then return end
+	local cf = state.isPlacingVu and makeStudioCFrame(dragStartPos, state.ghostVuPitch, state.ghostVuYaw, state.ghostVuRoll) or makeStudioCFrame(dragStartPos, state.ghostPitch, state.ghostYaw, state.ghostRoll)
+	local nextPos = dragStartPos + cf:VectorToWorldSpace(Vector3.FromNormalId(face)) * math.clamp(distance, -25, 25)
+	if camera and (nextPos - camera.CFrame.Position).Magnitude < 120 then if state.isPlacingVu then state.ghostVuPos = nextPos else state.ghostPos = nextPos end end
+end)
+moveHandles.MouseButton1Up:Connect(function() if state.isPlacingVu then if state.ghostVuPos then state.ghostVuOriginPos = state.ghostVuPos end else if state.ghostPos then state.ghostOriginPos = state.ghostPos end end; dragStartPos = nil; endGizmoCameraLock() end)
+resizeHandles.MouseButton1Down:Connect(function() beginGizmoCameraLock() end)
+resizeHandles.MouseDrag:Connect(function(face, distance)
+	local nextScale = math.clamp(state.scale + distance * 0.08, 0.2, 5.0); state.scale = nextScale; if sliderSetters.scale then sliderSetters.scale(nextScale) end; syncTextStockFromState()
+	if state.isPlacingVu and state.ghostVu and state.ghostVuBaseSizes then state.vuScale = nextScale; applyScaleToModel(state.ghostVu, state.ghostVuBaseSizes, state.ghostVuBaseOffsets, nextScale)
+	elseif state.isPlacing and state.ghostSub and state.ghostBaseSizes then applyScaleToModel(state.ghostSub, state.ghostBaseSizes, state.ghostBaseOffsets, nextScale) end
+end)
+resizeHandles.MouseButton1Up:Connect(function() endGizmoCameraLock() end)
+local rotDragStart = nil
+rotateHandles.MouseButton1Down:Connect(function() beginGizmoCameraLock(); state.lookYawEnabled = false; lookYawBtn.Text = "Look Yaw: OFF"; rotDragStart = state.isPlacingVu and { pitch = state.ghostVuPitch, yaw = state.ghostVuYaw, roll = state.ghostVuRoll } or { pitch = state.ghostPitch, yaw = state.ghostYaw, roll = state.ghostRoll } end)
+rotateHandles.MouseDrag:Connect(function(axis, relativeAngle)
+	if not rotDragStart then return end
+	local deg = math.deg(relativeAngle) * 0.35
+	if state.isPlacingVu then if axis == Enum.Axis.X then state.ghostVuPitch = (rotDragStart.pitch + deg) % 360 elseif axis == Enum.Axis.Y then state.ghostVuYaw = (rotDragStart.yaw + deg) % 360 elseif axis == Enum.Axis.Z then state.ghostVuRoll = (rotDragStart.roll + deg) % 360 end
+	else if axis == Enum.Axis.X then state.ghostPitch = (rotDragStart.pitch + deg) % 360 elseif axis == Enum.Axis.Y then state.ghostYaw = (rotDragStart.yaw + deg) % 360 elseif axis == Enum.Axis.Z then state.ghostRoll = (rotDragStart.roll + deg) % 360 end end
+end)
+rotateHandles.MouseButton1Up:Connect(function() rotDragStart = nil; endGizmoCameraLock() end)
+
+collapseBtn.MouseButton1Click:Connect(function() state.guiCollapsed = not state.guiCollapsed; body.Visible = not state.guiCollapsed; main.Size = state.guiCollapsed and UDim2.fromOffset(195, 44) or UDim2.fromOffset(326, 560); collapseBtn.Text = state.guiCollapsed and "MAX" or "MIN" end)
+UserInputService.InputChanged:Connect(function(input) if activeSlider and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then activeSlider(input.Position.X) end end)
+UserInputService.InputEnded:Connect(function(input) if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then activeSlider = nil; main.Draggable = true; body.ScrollingEnabled = true end end)
+
+task.spawn(function()
+	task.wait(1)
+	local placeKey = tostring(game.PlaceId or 0)
+	local savedList = state.savedSubsByPlace[placeKey]
+	if type(savedList) == "table" and #savedList > 0 then
+		local bySound = {}
+		for _, spec in ipairs(savedList) do local entry = createSubEntryFromSpec(spec); if entry and entry.soundId ~= "" then bySound[entry.soundId] = bySound[entry.soundId] or {}; table.insert(bySound[entry.soundId], entry) end end
+		for soundKey, group in pairs(bySound) do local url, displayId = resolveMusicTarget(soundKey); if url then playSyncedOnSubs(group, url, displayId) end end
+		refreshSubsWindow(); refreshConesWindow(); refreshVuWindow()
+	end
+	local savedVus = state.savedVusByPlace[placeKey]
+	if type(savedVus) == "table" and #savedVus > 0 then
+		for _, spec in ipairs(savedVus) do createVuEntryFromSpec(spec) end
+		refreshVuWindow()
+	end
+end)
+
+RunService.RenderStepped:Connect(function(dt)
+	camera = workspace.CurrentCamera
+	if state.isGizmoDragging and state.lockedCamCF and camera then camera.CameraType = Enum.CameraType.Scriptable; camera.CFrame = state.lockedCamCF end
+	local char = player.Character; local root = char and char:FindFirstChild("HumanoidRootPart")
+	local firstPerson = char and char:FindFirstChild("Head") and (camera.CFrame.Position - char.Head.Position).Magnitude < 1.5
+	if state.isPlacingVu and state.ghostVu then
+		centerDot.Visible = (not state.dotAutoHide) or firstPerson
+		if state.followDot and not state.touchDragWorld and not state.isGizmoDragging then state.ghostVuPos = safeRaycastCenterDot() end
+		if state.lookYawEnabled and not state.isGizmoDragging and not rotDragStart then state.ghostVuYaw = getYawFromCamera() end
+		local cf = makeStudioCFrame(state.ghostVuPos, state.ghostVuPitch, state.ghostVuYaw, state.ghostVuRoll); moveModelToCFrame(state.ghostVu, cf)
+		local _, vuSize = state.ghostVu:GetBoundingBox(); gizmoAnchor.Size = vuSize; gizmoAnchor.CFrame = cf
+		ghostBox.Adornee = gizmoAnchor; moveHandles.Adornee = (state.studioTool == "Move") and gizmoAnchor or nil; resizeHandles.Adornee = (state.studioTool == "Scale") and gizmoAnchor or nil; rotateHandles.Adornee = (state.studioTool == "Rotate") and gizmoAnchor or nil
+	elseif state.isPlacing and state.ghostSub then
+		centerDot.Visible = (not state.dotAutoHide) or firstPerson
+		if state.followDot and not state.touchDragWorld and not state.isGizmoDragging then state.ghostPos = safeRaycastCenterDot() end
+		if state.lookYawEnabled and not state.isGizmoDragging and not rotDragStart then state.ghostYaw = getYawFromCamera() end
+		local cf = makeStudioCFrame(state.ghostPos, state.ghostPitch, state.ghostYaw, state.ghostRoll); moveModelToCFrame(state.ghostSub, cf)
+		local _, subSize = state.ghostSub:GetBoundingBox(); gizmoAnchor.Size = subSize; gizmoAnchor.CFrame = cf
+		ghostBox.Adornee = gizmoAnchor; moveHandles.Adornee = (state.studioTool == "Move") and gizmoAnchor or nil; resizeHandles.Adornee = (state.studioTool == "Scale") and gizmoAnchor or nil; rotateHandles.Adornee = (state.studioTool == "Rotate") and gizmoAnchor or nil
+	else
+		centerDot.Visible = false; ghostBox.Adornee = nil; moveHandles.Adornee = nil; resizeHandles.Adornee = nil; rotateHandles.Adornee = nil
+	end
+	for part, info in pairs(state.seats) do
+		if info.seat and info.seat.Parent and part and part.Parent then
+			info.seat.CFrame = part.CFrame * CFrame.new(0, part.Size.Y * 0.5 + 0.2, 0); info.seat.Transparency = 1; info.seat.LocalTransparencyModifier = 1; info.seat.CanCollide = false; info.seat.CanQuery = false
+		end
+	end
+	local activeSubsCount = 0; for _, s in ipairs(state.subs) do if s.selected and s.model and s.model.Parent and s.sound and s.sound.IsPlaying then activeSubsCount += 1 end end
+	local subMultiplier = state.subBoosterEnabled and math.max(1, activeSubsCount) or 1
+	local maxLoudness, bestFactor = 0, 0; local subMetrics = {}
+	for _, s in ipairs(state.subs) do
+		if s.selected and s.model and s.model.Parent and s.sound then
+			local anchor = getAnchorPart(s.model)
+			local distFactor = (root and anchor) and math.clamp(1 - ((anchor.Position - root.Position).Magnitude / state.maxDistance), 0, 1) or 1
+			local subVol, subBass, subDist = s.volume or state.volume, math.clamp(s.bassGain or state.bassGain, 0, 24), s.distortion or state.distortion
+			s.sound.Volume = subVol * distFactor
+			if s.eq then s.eq.LowGain = state.subBoosterEnabled and math.clamp(subBass * (1 + (subMultiplier - 1) * 0.2), 0, 24) or subBass end
+			if s.dist then s.dist.Level = subDist end
+			local loudness = 0
+			if s.sound.IsPlaying then
+				loudness = math.clamp((s.sound.PlaybackLoudness or 0) / 360, 0, 1.8)
+				if s.effectsWork ~= false then
+					local scaledLoudness = state.subBoosterEnabled and (loudness * (1 + (subMultiplier - 1) * 0.15)) or loudness
+					if scaledLoudness > maxLoudness then maxLoudness = scaledLoudness end
+					if distFactor > bestFactor then bestFactor = distFactor end
+				end
+			end
+			table.insert(subMetrics, { entry = s, anchor = anchor, loudness = loudness })
+		end
+	end
+	if state.speakerKickEnabled and #subMetrics > 0 then
+		local syncLoudness = maxLoudness > 0 and maxLoudness or subMetrics[1].loudness
+		state.kickPhase += dt * (26 + syncLoudness * 36); local wave = math.sin(state.kickPhase)
+		for _, item in ipairs(subMetrics) do
+			local s = item.entry
+			if s.speakerMap then
+				local disp = math.clamp(wave * syncLoudness * state.speakerKickPower * 0.45, -1, 1)
+				local modelCF = s.cf or (item.anchor and item.anchor.CFrame) or CFrame.identity
+				for part, info in pairs(s.speakerMap) do
+					if part and part.Parent and info.baseCF and info.mode ~= "SEAT" then
+						local axisVec = sideToVector(info.mode or "AUTO", modelCF, part, s.model)
+						part.CFrame = CFrame.new(info.baseCF.Position + axisVec * disp) * (info.baseCF - info.baseCF.Position)
+					end
+				end
+			end
+		end
+	end
+	for _, vu in ipairs(state.vuMeters) do
+		if vu.model and vu.model.Parent and vu.housing and vu.segments then
+			local peak = 0
+			for _, s in ipairs(state.subs) do if vu.detectSubs[s] ~= false and s.sound and s.sound.IsPlaying then local l = math.clamp((s.sound.PlaybackLoudness or 0) / 360, 0, 1.5); if l > peak then peak = l end end end
+			vu.smooth += (peak - vu.smooth) * math.clamp(dt * 16, 0, 1)
+			local activeCount = math.floor(math.clamp(vu.smooth, 0, 1) * #vu.segments + 0.35)
+			local hs = vu.housing.Size; local totalW = hs.X * 0.80; local stepW = totalW / #vu.segments; local segW = math.max(0.03, stepW * (1 - VU_GAP_RATIO)); local startX = -totalW * 0.5 + stepW * 0.5
+			for i, segInfo in ipairs(vu.segments) do
+				local seg = segInfo.part
+				if seg and seg.Parent then
+					local lit = i <= activeCount; local ratio = i / #vu.segments
+					seg.Size = Vector3.new(segW, hs.Y * 0.42, hs.Z * 0.14); seg.CFrame = vu.housing.CFrame * CFrame.new(startX + (i - 1) * stepW, 0, hs.Z * 0.60)
+					if lit then seg.Transparency = 0; seg.Color = ratio > 0.82 and Color3.fromRGB(255, 65, 65) or (ratio > 0.55 and Color3.fromRGB(255, 210, 60) or Color3.fromRGB(90, 255, 150))
+					else seg.Transparency = 0.78; seg.Color = Color3.fromRGB(45, 52, 62) end
+				end
+			end
+		end
+	end
+	if not state.bassBlurEnabled then bassBlur.Enabled = false; bassBlur.Size = 0 end
+	if maxLoudness > 0.01 then
+		state.loudnessSmooth += (maxLoudness - state.loudnessSmooth) * math.clamp(dt * 18, 0, 1)
+		if state.shakeEnabled and bestFactor > 0.02 and state.shakeSensitivity > 0 and not state.isGizmoDragging then
+			state.shakePhase += dt * (18 + state.loudnessSmooth * 22); local pulse = (state.loudnessSmooth ^ 1.35) * bestFactor * state.shakeSensitivity * 0.42
+			camera.CFrame = camera.CFrame * CFrame.new(math.sin(state.shakePhase * 1.13) * pulse, math.cos(state.shakePhase * 1.71) * pulse * 1.25, 0)
+		end
+		if state.fovScaleEnabled then camera.FieldOfView += (math.clamp(state.baseFov + state.loudnessSmooth * bestFactor * state.shakeSensitivity * 18, 20, 120) - camera.FieldOfView) * math.clamp(dt * 18, 0, 1)
+		else camera.FieldOfView += (state.baseFov - camera.FieldOfView) * math.clamp(dt * 16, 0, 1) end
+		if state.bassBlurEnabled then bassBlur.Enabled = true; bassBlur.Size += (math.clamp(state.loudnessSmooth * bestFactor * state.shakeSensitivity * 12, 0, 24) - bassBlur.Size) * math.clamp(dt * 20, 0, 1) end
+	else
+		state.loudnessSmooth = math.max(0, state.loudnessSmooth - dt * 6)
+		if camera then camera.FieldOfView += (state.baseFov - camera.FieldOfView) * math.clamp(dt * 12, 0, 1) end
+		if state.bassBlurEnabled then bassBlur.Size += (0 - bassBlur.Size) * math.clamp(dt * 12, 0, 1) end
+	end
+end)
